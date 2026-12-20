@@ -14,7 +14,7 @@ from pathlib import Path
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.car.mazda_torque_seed import seed_car_defaults_offroad
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, use_sunnypilot_sla
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.source_auto import AUTO
 
 E2E_ASSISTS_MIGRATED = "ExperimentalAssistsDefaultOn"
@@ -53,9 +53,15 @@ def _migrate_lane_center_ui(params: Params) -> None:
 
 def _fold_speed_limit_sources(params: Params) -> None:
   # Car-first, map-first and combined became one Auto source 2026-11-05. No marker: the settings
-  # can no longer write 3 or 4, but a restored backup can.
+  # can still write 3 or 4 on a Santa Fe Hybrid using the original controller.
   try:
     if params.get("SpeedLimitPolicy", return_default=True) in (Policy.map_data_priority, Policy.combined):
+      previous = params.get("CarParamsPersistent")
+      if previous:
+        from openpilot.cereal import messaging
+        from opendbc.car.structs import car
+        if use_sunnypilot_sla(messaging.log_from_bytes(previous, car.CarParams)):
+          return
       params.put("SpeedLimitPolicy", int(AUTO), block=True)
       cloudlog.info("params_migration_zp: SpeedLimitPolicy folded into Auto")
   except Exception:

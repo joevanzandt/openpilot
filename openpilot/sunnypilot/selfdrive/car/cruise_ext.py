@@ -18,8 +18,11 @@ from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.dem
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.helpers import minimum_set_speed_ms
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.icbm_latch import IcbmLatch
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import ACTIVE_STATES as SESSION_ACTIVE_STATES
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import use_sunnypilot_sla
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers import compare_cluster_target
 
 ButtonType = car.CarState.ButtonEvent.Type
+SpeedLimitAssistState = custom.LongitudinalPlanSP.SpeedLimit.AssistState
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
 IcbmState = custom.IntelligentCruiseButtonManagement.IntelligentCruiseButtonManagementState
 CruiseIntent = custom.CarStateZP.CruiseSession.CruiseIntent
@@ -87,9 +90,20 @@ class VCruiseHelperSP:
     self.lp_source = LongitudinalPlanSource.cruise
     self.icbm_state = IcbmState.inactive
 
-    # classifies every +/- press once and owns the SLA session on non-pcm cars; no-op elsewhere
+    # Fixed for this drive. Only the selected car uses the upstream setpoint hooks below.
+    self.sunny_sla = use_sunnypilot_sla(CP)
     self.cruise_arbiter = CruiseArbiter(CP, CP_SP)
     self.cruise_arbiter.read_params(self.params)
+
+    # State for sunnypilot's planner-to-cruise handoff. The arbiter is passive on this path.
+    self.sla_state = SpeedLimitAssistState.disabled
+    self.prev_sla_state = SpeedLimitAssistState.disabled
+    self.has_speed_limit = False
+    self.speed_limit_final_last = 0.
+    self.speed_limit_final_last_kph = 0.
+    self.prev_speed_limit_final_last_kph = 0.
+    self.req_plus = False
+    self.req_minus = False
 
   @property
   def pcm_cruise_speed(self) -> bool:
@@ -177,9 +191,14 @@ class VCruiseHelperSP:
     return enabled
 
   def update_speed_limit_assist_v_cruise_non_pcm(self) -> None:
-    # upstream's hook after the non-pcm increments: the cruise arbiter adopts the limit into
-    # v_cruise itself (update_cruise_arbiter), so nothing is left to do here
-    pass
+    if not self.sunny_sla:
+      return  # the arbiter updates the setpoint in update_cruise_arbiter
+    if self.sla_state in SESSION_ACTIVE_STATES and (self.prev_sla_state not in SESSION_ACTIVE_STATES or
+                                                    self.update_speed_limit_final_last_changed):
+      self.v_cruise_kph = np.clip(round(self.speed_limit_final_last_kph, 1), self.v_cruise_min, V_CRUISE_MAX)
+
+    self.prev_sla_state = self.sla_state
+    self.prev_speed_limit_final_last_kph = self.speed_limit_final_last_kph
 
   def reconcile_setpoint_with_dash(self, CS: car.CarState) -> None:
     if self.pcm_cruise_speed or not self.CP.pcmCruise:
@@ -226,9 +245,23 @@ class VCruiseHelperSP:
         self._set_setpoint(min(self.v_cruise_kph, dash_kph))
 
   def update_speed_limit_assist(self, is_metric, LP_SP: custom.LongitudinalPlanSP) -> None:
+    if self.sunny_sla:
+      resolver = LP_SP.speedLimit.resolver
+      self.has_speed_limit = resolver.speedLimitValid or resolver.speedLimitLastValid
+      self.speed_limit_final_last = LP_SP.speedLimit.resolver.speedLimitFinalLast
+      self.speed_limit_final_last_kph = self.speed_limit_final_last * CV.MS_TO_KPH
+      self.sla_state = LP_SP.speedLimit.assist.state
+      self.req_plus, self.req_minus = compare_cluster_target(self.v_cruise_cluster_kph * CV.KPH_TO_MS,
+                                                             self.speed_limit_final_last, is_metric)
+      return
+
     self.cruise_arbiter.is_metric = is_metric
     # a plain copy of the resolver fields, so repeating it on an unchanged plan is a no-op
     self.cruise_arbiter.update_limit(LP_SP)
+
+  @property
+  def update_speed_limit_final_last_changed(self) -> bool:
+    return self.has_speed_limit and bool(self.speed_limit_final_last_kph != self.prev_speed_limit_final_last_kph)
 
   def update_plan_regime(self, LP_SP: custom.LongitudinalPlanSP, CC_SP: custom.CarControlSP) -> None:
     # the plan/actuation regime the reconciler gates on; card feeds it right before the
@@ -237,6 +270,15 @@ class VCruiseHelperSP:
     self.icbm_state = CC_SP.intelligentCruiseButtonManagement.state
 
   def update_speed_limit_assist_pre_active_confirmed(self, button_type) -> bool:
+    if self.sunny_sla:
+      if self.sla_state == SpeedLimitAssistState.preActive or self.prev_sla_state == SpeedLimitAssistState.preActive:
+        if button_type == ButtonType.decelCruise and self.req_minus:
+          return True
+        if button_type == ButtonType.accelCruise and self.req_plus:
+          return True
+
+      return False
+
     # upstream's hook in the increment path: a confirm- or dismiss-owned press carries
     # session semantics, and the ECU's own step comes back via dash reconciliation, so
     # incrementing here would count it twice

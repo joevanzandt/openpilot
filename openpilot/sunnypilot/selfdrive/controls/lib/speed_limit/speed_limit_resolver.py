@@ -15,7 +15,7 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_ADAPT_ACC
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.limits import COMMIT_FRAC, OP_LONG_COAST_A, get_planning_limits
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType, use_sunnypilot_sla
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.source_auto import AutoSource, CarLimitHold, car_shows_limit, is_auto
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
@@ -40,7 +40,8 @@ class SpeedLimitResolver:
     self.frame = -1
     # swap to the upcoming lower limit once we are inside the braking distance the
     # platform can actually deliver (openpilot long coasts to it); the fixed LIMIT_ADAPT_ACC remains the no-CP fallback
-    if CP is None:
+    self._sunny_sla = use_sunnypilot_sla(CP)
+    if CP is None or self._sunny_sla:
       self._adapt_acc = LIMIT_ADAPT_ACC
     else:
       a_budget = OP_LONG_COAST_A if CP.openpilotLongitudinalControl else get_planning_limits(CP).a_budget
@@ -125,7 +126,8 @@ class SpeedLimitResolver:
 
   def _get_from_car_state(self, sm: messaging.SubMaster) -> None:
     self._reset_limit_sources(SpeedLimitSource.car)
-    self.limit_solutions[SpeedLimitSource.car] = self._car_hold.update(sm['carStateSP'].speedLimit)
+    limit = sm['carStateSP'].speedLimit
+    self.limit_solutions[SpeedLimitSource.car] = limit if self._sunny_sla else self._car_hold.update(limit)
     self.distance_solutions[SpeedLimitSource.car] = 0.
 
   def _get_from_map_data(self, sm: messaging.SubMaster) -> None:
@@ -165,8 +167,8 @@ class SpeedLimitResolver:
         self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
 
   def _get_source_solution_according_to_policy(self) -> custom.LongitudinalPlanSP.SpeedLimit.Source:
-    # Auto (source_auto.py) takes every policy but car-only and map-only, so below runs only for those two
-    if is_auto(self.policy, self._car_reports):
+    # Let sunnypilot evaluate all five policies, including Map First and Combined.
+    if not self._sunny_sla and is_auto(self.policy, self._car_reports):
       return self._auto.pick(self.limit_solutions[SpeedLimitSource.car], self.limit_solutions[SpeedLimitSource.map],
                              self.distance_solutions[SpeedLimitSource.map], self.v_ego)
 

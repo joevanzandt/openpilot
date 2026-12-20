@@ -11,6 +11,7 @@ from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase, Priority, ET, Alert, \
   NoEntryAlert, ImmediateDisableAlert, EngagementAlert, AlertCallbackType, wrong_car_mode_alert
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import PCM_LONG_REQUIRED_MAX_SET_SPEED, CONFIRM_SPEED_THRESHOLD
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import use_sunnypilot_sla
 from openpilot.common.hardware import HARDWARE
 from openpilot.sunnypilot.selfdrive.selfdrived.events_zp import EVENTS_SP_ZP, EventsWithZP
 
@@ -259,4 +260,20 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 }
 
+
+def _speed_limit_warning(event: int) -> AlertCallbackType:
+  upstream = EVENTS_SP[event][ET.WARNING]
+  zoom = EVENTS_SP_ZP[event][ET.WARNING]
+
+  def warning(CP, CS, sm, metric, soft_disable_time, personality):
+    alert = upstream if use_sunnypilot_sla(CP) else zoom
+    return alert if isinstance(alert, Alert) else alert(CP, CS, sm, metric, soft_disable_time, personality)
+
+  return warning
+
+
+# Capture the original alerts before installing zoompilot's overrides. Leave every other event alone.
+_sla_warnings = {e: {ET.WARNING: _speed_limit_warning(e)}
+                 for e in (EventNameSP.speedLimitPreActive, EventNameSP.speedLimitActive, EventNameSP.speedLimitChanged)}
 EVENTS_SP.update(EVENTS_SP_ZP)
+EVENTS_SP.update(_sla_warnings)

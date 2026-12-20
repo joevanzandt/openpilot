@@ -25,6 +25,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAle
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.limits import OP_LONG_A_BUDGET, OP_LONG_RELEASE_JERK_X, op_long_cruise_jerk
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.zoompilot import make_smart_cruise_control
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_mirror import SpeedLimitAssistMirror
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import use_sunnypilot_sla
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers import pcm_machine_owns_sla
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.icbm_latch import icbm_active
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist_zp import SpeedLimitAssistZP
@@ -60,7 +62,10 @@ class LongitudinalPlannerSP:
     self.CP = CP
     self.CP_SP = CP_SP
     self.resolver = SpeedLimitResolver(CP, CP_SP)
-    # cars whose setpoint only the driver can move run the SLA machine here; everywhere
+    # The original controller consumes the release toggles already published by selfdrived.
+    # This choice is fixed for this CarParams. No ICBM handoff is possible on this platform.
+    self.sunny_sla = SpeedLimitAssist(CP, CP_SP) if use_sunnypilot_sla(CP) else None
+    # For other cars whose setpoint only the driver can move, run the ZP machine here; everywhere
     # else it runs in card (the cruise arbiter, next to the buttons and the setpoint) and
     # gets mirrored (speed_limit.helpers.pcm_machine_owns_sla). On Mazda alpha long the owner
     # follows card's ICBM decision, which only moves between engagements.
@@ -80,6 +85,8 @@ class LongitudinalPlannerSP:
     self.v_ego = 0.
 
   def _sla_owner(self, icbm: bool):
+    if self.sunny_sla is not None:
+      return self.sunny_sla
     # the machine exists only on pcm openpilot-long cars, where it owns SLA while ICBM is passive
     return self.sla_machine if self.sla_machine is not None and not icbm else self.sla_mirror
 
@@ -106,7 +113,8 @@ class LongitudinalPlannerSP:
     if sla is not self.sla:
       sla.reset()
       self.sla = sla
-    self.sla_mirror.session = sm['carStateSP'].zoompilot.cruiseSession
+    if self.sunny_sla is None:
+      self.sla_mirror.session = sm['carStateSP'].zoompilot.cruiseSession
     has_speed_limit = self.resolver.speed_limit_valid or self.resolver.speed_limit_last_valid
     self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)

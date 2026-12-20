@@ -27,3 +27,13 @@ class Mode(IntEnumBase):
   information = 1
   warning = 2
   assist = 3
+
+
+def use_sunnypilot_sla(CP) -> bool:
+  """Select one SLA owner for the whole drive, using the same CarParams in card and plannerd.
+
+  opendbc groups the 2022 and 2023 Santa Fe Hybrid under one fingerprint. Only the
+  openpilot-owned setpoint is in scope. Stock ACC and its button servo stay on zoompilot.
+  """
+  return bool(getattr(CP, "carFingerprint", None) == "HYUNDAI_SANTA_FE_HEV_2022"
+              and CP.brand == "hyundai" and CP.openpilotLongitudinalControl and not CP.pcmCruise)

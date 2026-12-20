@@ -18,7 +18,7 @@ from opendbc.car.structs import car
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_CTRL
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import ACTIVE_STATES, V_CRUISE_UNSET
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode, use_sunnypilot_sla
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers import compare_cluster_target, confirm_needed_for_change, pcm_machine_owns_sla, \
   settle_conv
 
@@ -107,7 +107,7 @@ class CruiseArbiter:
       self._prompt_deferred = False
 
   def _applicable_for(self, icbm_active: bool) -> bool:
-    return not pcm_machine_owns_sla(self.CP, icbm_active)
+    return not use_sunnypilot_sla(self.CP) and not pcm_machine_owns_sla(self.CP, icbm_active)
 
   def read_params(self, params):
     # read even while the plannerd machine owns the session: ICBM can hand it back here
