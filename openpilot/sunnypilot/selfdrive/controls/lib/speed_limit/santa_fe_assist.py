@@ -23,6 +23,7 @@ class SantaFeSpeedLimitAssist(SpeedLimitAssist):
     super().__init__(CP, CP_SP)
     self.resolver = resolver
     self._previous_target = 0.
+    self._previous_preview = False
     self._last_change = -float("inf")
     self._pressed = 0
     self._sample_time = 0.
@@ -64,6 +65,10 @@ class SantaFeSpeedLimitAssist(SpeedLimitAssist):
     change = abs(self._speed_limit_final_last - current)
     if change <= SETPOINT_EPS:
       return False
+    # If a preview disappears or its source changes before the zone arrives,
+    # do not automatically raise cruise back to the old limit, even after 5 s.
+    if (self._previous_preview or self.resolver.using_map_preview) and self._speed_limit_final_last > current:
+      return True
     return bool(self._pressed or time.monotonic() - self._last_change < REPEAT_WINDOW or change > step + WIRE_EPS)
 
   def _update_non_pcm_long_confirmed_state(self) -> bool:
@@ -116,6 +121,8 @@ class SantaFeSpeedLimitAssist(SpeedLimitAssist):
     elif active and (previous == State.preActive or (previous == State.active and changed)):
       if abs(self.v_cruise_cluster - target) > SETPOINT_EPS:
         self._last_change = time.monotonic()
+    if self._speed_limit > 0.:
+      self._previous_preview = self.resolver.using_map_preview
     self._previous_target = target
     return enabled, active
 

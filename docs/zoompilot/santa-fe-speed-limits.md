@@ -1,6 +1,6 @@
 # Santa Fe Hybrid · Speed Limit Assist
 
-**Experimental branch for disconnected bench testing.** This is a change to the Speed Limit Assist confirmation policy on top of `santa-fe-sla` at `6e942417564f`. It has no vehicle validation. Leave the device disconnected from the vehicle.
+**Experimental branch for disconnected bench testing.** This branch adds map lookahead corrections to `santa-fe-sla-fixed10` at `ca1ff1218226`. It has no vehicle validation. Leave the device disconnected from the vehicle.
 
 ## When a new limit arrives
 
@@ -13,12 +13,22 @@ The following rules apply to an already active session. The current cruise setti
 
 The original initial engagement and manual override rules still apply. A speed limit can be wrong or arrive late. The five-second check cannot judge whether a requested maneuver is appropriate for the road.
 
+## Anticipating a lower mapped limit
+
+The old calculation subtracted a GPS calendar timestamp from the system's elapsed time. That could make a nearby speed change appear impossibly far away. The Santa Fe resolver uses the monotonic timestamps in the message headers. It checks GPS and map freshness separately and estimates travel since the map reading using speed times the age of that reading.
+
+- The map publisher runs once per second. Both messages must be valid, have timestamps less than two seconds old, and arrive in order. GPS must have a fix. Invalid readings cannot initiate a new map change. The existing source policy can fall back to the vehicle, and loss of all sources leaves the previous setpoint in place.
+- A preview requires a known current limit, a lower limit ahead, a positive distance and a vehicle speed above the upcoming posted limit. Higher limits wait for the current zone to change. The inherited distance calculation still uses 1 m/s² and the posted limit before offsets. At 55 mph, a 45 mph limit becomes eligible about 328 ft in advance. This describes the target decision only.
+- Slowing down can shrink that calculated distance. While the same two zones remain visible within the original reported range, the lower preview stays selected. If it disappears before the lower zone becomes current, returning to a higher target requires confirmation even after five seconds. A preview also cannot automatically raise an already lower setpoint.
+- The five seconds run from the last accepted target change. With a short intermediate zone, the second change can still require confirmation. Timing depends on the approach speed and when map messages arrive.
+- A plausible but incorrect map entry can still produce a wrong target. Message timestamps cannot verify the underlying speed signs, the road match or the age of a value republished by the map service. A prediction can arrive late, and a prompt can expire before the sign.
+
 ## Inherited behavior
 
 The switch is fixed per drive. It requires the Hyundai 2022–23 Santa Fe Hybrid fingerprint, openpilot longitudinal control, and a cruise setpoint owned by openpilot. There is no change to whether Alpha Long is selected. Stock adaptive cruise, other cars and Zoompilot's separate model-based Set Speed Assist keep their existing paths.
 
 - The planner uses a Santa Fe subclass of SpeedLimitAssist. The card-side arbiter remains passive. The cruise helper separates manual from confirmation presses at button-down.
-- The resolver uses sunnypilot's map lookahead, source selection and unfiltered vehicle reading. Source selection also determines the limit shown in Info and Warning modes.
+- The resolver retains sunnypilot's source selection and unfiltered vehicle reading. The map correction also applies to the limit shown in Info and Warning modes when the map is selected.
 - The 3X menu restores Car Only, Map Only, Car First, Map First and Combined. A stored Auto value of 2 now means Car First. Prior choices already erased by Zoompilot cannot be recovered. The last saved vehicle configuration is used to preserve options 3 and 4 across restarts.
 - The 3X warning text and chimes use the upstream event mappings. The web-based sunnylink settings and comma four menu remain Zoompilot's. They may label value 2 as Auto and omit options 3 and 4.
 - Model selection, Jetlink, curve controls, steering, following, vehicle interfaces, actuator limits and firmware remain on the pinned Zoompilot build. The host planner still selects among targets and keeps its numerical checks. Matching cruise decisions does not guarantee identical vehicle motion.
@@ -31,6 +41,9 @@ The switch is fixed per drive. It requires the Hyundai 2022–23 Santa Fe Hybrid
 | 45 mph to 55 mph after 3 seconds at the previous new limit | Ask for a fresh press |
 | 55 mph to 70 mph | Ask for a fresh press |
 | 35 mph to 45 mph with +10% | Eligible for 38.5 mph to 49.5 mph before setpoint rounding |
+| 55 mph with a 45 mph zone 350 ft away in a fresh map reading | Remain at 55 mph |
+| Same map reading 0.5 seconds later at 55 mph | About 310 ft remain. The lower limit is eligible |
+| 45 mph with a 55 mph zone ahead | Wait for 55 mph to become current |
 | Manual tap from 35 mph to 36 mph, then 45 mph a quarter-second later | Keep the manual setting and prompt |
 
 ## Validation boundary

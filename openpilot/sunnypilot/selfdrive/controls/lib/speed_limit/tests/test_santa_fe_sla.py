@@ -1,5 +1,8 @@
 """Offline tests for the Santa Fe Hybrid Speed Limit Assist port. No car or CAN transport."""
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import pytest
 
 from opendbc.car import gen_empty_fingerprint
 from opendbc.car.hyundai.interface import CarInterface
@@ -7,6 +10,7 @@ from opendbc.car.hyundai.values import CAR
 from opendbc.car.structs import car
 from openpilot.cereal import custom
 from openpilot.common.constants import CV
+from openpilot.common.parameterized import parameterized
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.cruise import VCruiseHelper
@@ -249,3 +253,131 @@ class TestSantaFeSLA(OpenpilotTestCase):
     h.update_speed_limit_assist(False, lp)
     h.update_v_cruise(cs, True, False)
     assert round(h.v_cruise_cluster_kph * CV.KPH_TO_MPH) == 36
+
+  def _map(self, now=11., *, current=55., ahead=45., feet=300., ego=55., gps_age=0., map_age=0.,
+           fix=True, valid=True, gps_valid=True, car_limit=0., utc=1797800000000):
+    r = self.p.resolver
+    gps = r._gps_location_service
+    sm = Mock()
+    sm.valid = {gps: gps_valid, 'liveMapDataSP': valid}
+    sm.logMonoTime = {gps: round((now - gps_age) * 1e9), 'liveMapDataSP': round((now - map_age) * 1e9)}
+    sm.__getitem__ = Mock(side_effect={
+      gps: SimpleNamespace(unixTimestampMillis=utc, hasFix=fix),
+      'carStateSP': SimpleNamespace(speedLimit=car_limit * MPH),
+      'liveMapDataSP': SimpleNamespace(speedLimit=current * MPH, speedLimitValid=current > 0.,
+                                       speedLimitAhead=ahead * MPH, speedLimitAheadValid=ahead > 0.,
+                                       speedLimitAheadDistance=feet * .3048),
+    }.__getitem__)
+    with patch("time.monotonic", return_value=now):
+      r.update(ego * MPH, sm)
+    return r.speed_limit / MPH
+
+  @parameterized.expand(['gpsLocation', 'gpsLocationExternal'])
+  def test_age_belongs_to_map_sample(self, gps):
+    r = self.p.resolver
+    r._gps_location_service = gps
+    # A half-second-old GPS message cannot move a brand new 350 ft reading inside 328 ft.
+    assert self._map(feet=350., gps_age=.5) == pytest.approx(55.)
+    assert self._map(11.5, feet=350., map_age=.5, utc=0) == pytest.approx(45.)
+    assert r.distance == pytest.approx(350. * .3048 - 55. * MPH * .5)
+    assert r.using_map_preview
+
+  @parameterized.expand([
+    {'fix': False}, {'valid': False}, {'gps_valid': False}, {'map_age': 2.}, {'gps_age': 2.},
+    {'map_age': -.01}, {'gps_age': -.01}, {'map_age': 11.}, {'gps_age': 11.},
+    {'current': 0.}, {'current': float("inf")},
+  ])
+  def test_map_requires_live_gps_and_map(self, bad):
+    assert self._map(**bad) == 0.
+    assert not self.p.resolver.using_map_preview
+    assert self._map(12.) == pytest.approx(45.)
+
+  def test_reordered_readings_cannot_change_target(self):
+    assert self._map() == pytest.approx(45.)
+    assert self._map(11.1, map_age=.2, ahead=35.) == 0.
+    assert self._map(11.1, gps_age=.2, ahead=35.) == 0.
+    assert self._map(11.2) == pytest.approx(45.)
+
+  @parameterized.expand([
+    {'feet': 0.}, {'feet': -1.}, {'feet': float("inf")}, {'feet': float("nan")},
+    {'ahead': 0.}, {'ahead': float("nan")}, {'ahead': 65., 'ego': 70.},
+    {'ego': float("nan")}, {'ego': 40.}, {'ego': 0.},
+  ])
+  def test_bad_or_higher_preview_keeps_current_zone(self, bad):
+    assert self._map(**bad) == pytest.approx(55.)
+    assert not self.p.resolver.using_map_preview
+
+  def test_approach_does_not_oscillate_as_car_slows(self):
+    assert self._map(feet=330.) == pytest.approx(55.)
+    assert self._map(11.05, feet=330., map_age=.05) == pytest.approx(45.)
+    assert self._map(12., feet=245., ego=51.) == pytest.approx(45.)
+    assert self._map(13., feet=175., ego=45.) == pytest.approx(45.)
+    assert self._map(14., feet=120., ego=40.) == pytest.approx(45.)
+    assert self.p.resolver.using_map_preview
+    assert self._map(16., current=45., ahead=55., feet=80., ego=60.) == pytest.approx(45.)
+    assert not self.p.resolver.using_map_preview
+    assert self._map(18., current=55., ahead=0.) == pytest.approx(55.)
+
+  def test_receding_or_replaced_zone_clears_approach(self):
+    assert self._map() == pytest.approx(45.)
+    assert self._map(12., feet=900., ego=42.) == pytest.approx(55.)
+    assert self._map(13., feet=200., ahead=35.) == pytest.approx(35.)
+    assert self._map(14., feet=100., ahead=65.) == pytest.approx(55.)
+    assert not self.p.resolver.using_map_preview
+
+  def test_preview_withdrawal_after_gps_loss_needs_new_press(self):
+    self._engage(55)
+    assert self._plan(11., self._map(), 55) == State.active
+    self._plan(11.05, self._map(11.05), 45)
+    assert self._plan(11.1, self._map(11.1), 45) == State.active
+    self._plan(12., self._map(12., fix=False), 45)
+    assert self._plan(17., self._map(17., ahead=0.), 45) == State.preActive
+    plus = 1 << Button.Type.accelCruise
+    assert self._plan(17.05, 55, 45) == State.preActive
+    assert self._plan(17.10, 55, 45, pressed=plus) == State.preActive
+    assert self._plan(17.15, 55, 45, toggle=plus) == State.active
+
+  def test_lower_preview_cannot_auto_raise_a_lower_setpoint(self):
+    self._engage(40)
+    assert self._plan(11., self._map(), 40) == State.preActive
+
+  @parameterized.expand([(4.95, State.preActive), (5., State.active), (7.2, State.active)])
+  def test_timing_between_two_reductions(self, gap, expected):
+    self._engage(55)
+    assert self._plan(11., self._map(), 55) == State.active
+    self._plan(11.05, self._map(11.05), 45)
+    assert self._plan(11.1, self._map(11.1), 45) == State.active
+    assert self._plan(15., self._map(15., current=45., ahead=35., feet=409., ego=45.), 45) == State.active
+    when = 11. + gap
+    assert self._plan(when, self._map(when, current=45., ahead=35., feet=250., ego=45.), 45) == expected
+
+  def test_vehicle_policy_and_map_fallback(self):
+    for policy, expected in [(Policy.car_state_only, 55.), (Policy.car_state_priority, 55.),
+                             (Policy.map_data_priority, 45.), (Policy.combined, 45.)]:
+      self.params.put("SpeedLimitPolicy", int(policy), block=True)
+      self.p.resolver.policy = policy
+      assert self._map(car_limit=55.) == pytest.approx(expected)
+      assert self.p.resolver.using_map_preview == (expected == 45.)
+      assert self._map(car_limit=55., fix=False) == pytest.approx(55.)
+      assert not self.p.resolver.using_map_preview
+
+  def test_large_advance_drop_needs_confirmation(self):
+    self._engage(55)
+    assert self._plan(11., self._map(ahead=35., feet=500.), 55) == State.preActive
+
+  def test_after_new_zone_is_current_next_increase_is_ordinary(self):
+    self._engage(55)
+    assert self._plan(11., self._map(), 55) == State.active
+    self._plan(11.05, self._map(11.05), 45)
+    self._plan(11.10, self._map(11.10), 45)
+    assert self._plan(15., self._map(15., current=45., ahead=55., feet=80.), 45) == State.active
+    assert self._plan(17., self._map(17., current=55., ahead=0.), 45) == State.active
+
+  def test_same_preview_keeps_its_guard_across_a_map_gap(self):
+    self._engage(55)
+    self._plan(11., self._map(), 55)
+    self._plan(11.05, self._map(11.05), 45)
+    self._plan(11.10, self._map(11.10), 45)
+    assert self._plan(12., self._map(12., valid=False), 45) == State.active
+    assert self._plan(13., self._map(13., feet=120.), 45) == State.active
+    assert self._plan(17., self._map(17., ahead=0.), 45) == State.preActive

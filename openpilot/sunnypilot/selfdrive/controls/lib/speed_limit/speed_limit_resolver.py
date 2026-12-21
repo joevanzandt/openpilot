@@ -4,6 +4,7 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import math
 import time
 
 import openpilot.cereal.messaging as messaging
@@ -21,6 +22,10 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.source_auto import 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
 ALL_SOURCES = tuple(SpeedLimitSource.schema.enumerants.values())
+
+# The map publisher runs at 1 Hz. Match the GPS fuser's two-second fix timeout
+# and never project an old distance through a prolonged publisher outage.
+SANTA_FE_MAP_TIMEOUT = 2.0
 
 
 class SpeedLimitResolver:
@@ -52,6 +57,9 @@ class SpeedLimitResolver:
     self._auto = AutoSource()
 
     self._gps_location_service = get_gps_location_service(self.params)
+    self._map_approach: tuple[float, float, float] | None = None
+    self._map_stamp = 0
+    self._gps_stamp = 0
     self.limit_solutions = {}  # Store for speed limit solutions from different sources
     self.distance_solutions = {}  # Store for distance to current speed limit start for different sources
 
@@ -132,7 +140,57 @@ class SpeedLimitResolver:
 
   def _get_from_map_data(self, sm: messaging.SubMaster) -> None:
     self._reset_limit_sources(SpeedLimitSource.map)
-    self._process_map_data(sm)
+    if self._sunny_sla:
+      self._process_santa_fe_map(sm)
+    else:
+      self._process_map_data(sm)
+
+  @property
+  def using_map_preview(self) -> bool:
+    return self.source == SpeedLimitSource.map and self._map_approach is not None
+
+  def _process_santa_fe_map(self, sm: messaging.SubMaster) -> None:
+    previous = self._map_approach
+    self._map_approach = None
+    gps = self._gps_location_service
+    if not sm.valid['liveMapDataSP'] or not sm.valid[gps] or not sm[gps].hasFix:
+      return
+
+    # Both message headers use the monotonic clock. GPS payload time is UTC.
+    # The distance belongs to the map publication, even when GPS updates faster.
+    now = time.monotonic()
+    map_stamp, gps_stamp = sm.logMonoTime['liveMapDataSP'], sm.logMonoTime[gps]
+    map_age, gps_age = now - map_stamp / 1e9, now - gps_stamp / 1e9
+    if not (map_stamp > 0 and gps_stamp > 0 and map_stamp >= self._map_stamp and gps_stamp >= self._gps_stamp and
+            0. <= map_age < SANTA_FE_MAP_TIMEOUT and 0. <= gps_age < SANTA_FE_MAP_TIMEOUT):
+      return
+    self._map_stamp, self._gps_stamp = map_stamp, gps_stamp
+
+    data = sm['liveMapDataSP']
+    current, ahead = data.speedLimit, data.speedLimitAhead
+    if not data.speedLimitValid or not math.isfinite(current) or current <= 0.:
+      return
+    self.limit_solutions[SpeedLimitSource.map] = current
+
+    # A zero distance can mean missing coordinates. Only preview a reduction
+    # from a known zone, even when travelling faster than both mapped limits.
+    reported = data.speedLimitAheadDistance
+    if not (data.speedLimitAheadValid and 0. < ahead < current and math.isfinite(reported) and reported > 0.
+            and math.isfinite(self.v_ego) and self.v_ego >= 0.):
+      return
+
+    remaining = max(0., reported - self.v_ego * map_age)
+    # Keep a corroborated reduction as the car slows. Recomputing the braking
+    # distance alone could switch back to the higher limit before the sign.
+    if previous is not None and previous[:2] == (current, ahead) and reported <= previous[2]:
+      self._map_approach = previous
+    elif self.v_ego > ahead and remaining <= (ahead**2 - self.v_ego**2) / (2. * self._adapt_acc):
+      self._map_approach = (current, ahead, reported)
+    else:
+      return
+
+    self.limit_solutions[SpeedLimitSource.map] = ahead
+    self.distance_solutions[SpeedLimitSource.map] = remaining
 
   def _process_map_data(self, sm: messaging.SubMaster) -> None:
     gps_data = sm[self._gps_location_service]
