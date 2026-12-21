@@ -80,6 +80,15 @@ class EventsSP(EventsWithZP, EventsBase):
     super().__init__()
     self.event_counters = dict.fromkeys(EVENTS_SP.keys(), 0)
 
+  def alert_sound(self, CP, alert) -> int:
+    # Keep the five-second banner, but release the one-shot sound when its
+    # event ends. Otherwise soundd merges a quick correction into the first beep.
+    if alert.audible_alert == AudibleAlertSP.promptSingleHigh and use_sunnypilot_sla(CP):
+      for event in (EventNameSP.speedLimitChanged, EventNameSP.speedLimitActive):
+        if alert.alert_type == f"{EVENT_NAME_SP[event]}/{ET.WARNING}" and event not in self.names:
+          return AudibleAlert.none
+    return alert.audible_alert
+
   def get_events_mapping(self) -> dict[int, dict[str, Alert | AlertCallbackType]]:
     return EVENTS_SP
 

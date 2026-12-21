@@ -381,3 +381,130 @@ class TestSantaFeSLA(OpenpilotTestCase):
     assert self._plan(12., self._map(12., valid=False), 45) == State.active
     assert self._plan(13., self._map(13., feet=120.), 45) == State.active
     assert self._plan(17., self._map(17., ahead=0.), 45) == State.preActive
+
+  def _feed(self, now, limit, cluster, *, stamp=None, valid=True, session=None, pressed=0):
+    r, sla = self.p.resolver, self.p.sla
+    gps = r._gps_location_service
+    sm = Mock()
+    sm.valid = {gps: True, 'liveMapDataSP': valid}
+    sm.logMonoTime = {gps: round(now * 1e9), 'liveMapDataSP': round((now if stamp is None else stamp) * 1e9)}
+    sm.__getitem__ = Mock(side_effect={
+      gps: SimpleNamespace(hasFix=True),
+      'carState': car.CarState(vCruiseCluster=cluster * CV.MPH_TO_KPH),
+      'carControl': car.CarControl(enabled=True),
+      'carStateSP': custom.CarStateSP(),
+      'liveMapDataSP': custom.LiveMapDataSP(speedLimit=limit * MPH, speedLimitValid=True),
+    }.__getitem__)
+    self.p.events_sp.clear()
+    with patch("time.monotonic", return_value=now):
+      sla.sample_buttons(pressed, now)
+      sla.prepare(custom.CarStateSP().zoompilot.cruiseSession if session is None else session, True, False, cluster * MPH)
+      r.update(20 * MPH, sm, defer_rise=sla.defer_map_rise)
+      sla.update(True, False, 20 * MPH, 0., cluster * MPH, r.speed_limit, r.speed_limit_final_last,
+                 r.speed_limit_valid or r.speed_limit_last_valid, r.distance, self.p.events_sp)
+    return sla.state, r.speed_limit_final_last / MPH
+
+  def test_one_map_publication_repeated_twenty_times_never_raises_cruise(self):
+    self._engage(35)
+    for i in range(20):
+      assert self._feed(11. + .05 * i, 45, 35, stamp=11.) == (State.active, pytest.approx(35.))
+      assert not self.p.events_sp.names
+    assert self._feed(12., 35, 35) == (State.active, pytest.approx(35.))
+
+  @parameterized.expand([(0,), (10,), (-10,)])
+  def test_two_map_publications_then_rapid_correction(self, value):
+    r = self.p.resolver
+    self.params.put("SpeedLimitOffsetType", int(OffsetType.percentage), block=True)
+    self.params.put("SpeedLimitValueOffset", value, block=True)
+    r.offset_type, r.offset_value = OffsetType.percentage, value
+    a, b = 35 * (1 + value / 100.), 45 * (1 + value / 100.)
+    self._engage(35, a)
+    assert self._feed(11., 45, a) == (State.active, pytest.approx(a))
+    assert self._feed(12., 45, a) == (State.active, pytest.approx(b))
+    assert len(self.p.events_sp.names) == 1
+    self._feed(12.05, 45, b, stamp=12.)
+    assert not self.p.events_sp.names
+    assert self._feed(13., 35, b) == (State.active, pytest.approx(a))
+    assert len(self.p.events_sp.names) == 1
+    assert self._feed(14., 45, a)[0] == State.preActive
+
+  def test_map_gap_or_replacement_restarts_count(self):
+    self._engage(35)
+    self._feed(11., 45, 35)
+    self._feed(11.5, 45, 35, valid=False)
+    assert self._feed(12., 45, 35)[1] == pytest.approx(35.)
+    assert self._feed(14., 45, 35)[1] == pytest.approx(35.)
+    assert self._feed(15., 40, 35)[1] == pytest.approx(35.)
+    assert self._feed(16., 40, 35)[1] == pytest.approx(40.)
+
+  @parameterized.expand([(40,), (55,), (30,)])
+  def test_nonmatching_second_target_still_prompts_immediately(self, target):
+    self._engage(35)
+    self._feed(11., 45, 35)
+    self._feed(12., 45, 35)
+    assert self._feed(16.99, target, 45)[0] == State.preActive
+    assert self._feed(17.1, target, 45)[0] == State.preActive
+
+  def test_held_button_blocks_automatic_correction(self):
+    self._engage(35)
+    self._feed(11., 45, 35)
+    self._feed(12., 45, 35)
+    assert self._feed(13., 35, 45, pressed=1 << Button.Type.decelCruise)[0] == State.preActive
+
+  def _card_hold(self, a, b, key, frames, *, automatic=True, elapsed=.5):
+    h = self.h
+    h.v_cruise_kph = h.v_cruise_cluster_kph = round(a * CV.MPH_TO_KPH, 1)
+    cs = car.CarState(cruiseState={"available": True})
+    lp = custom.LongitudinalPlanSP()
+    lp.speedLimit.resolver.speedLimitValid = True
+
+    def tick(t, pressed=None):
+      cs.buttonEvents = [] if pressed is None else [Button(type=key, pressed=pressed)]
+      with patch("time.monotonic", return_value=t):
+        h.update_speed_limit_assist(False, lp)
+        h.update_v_cruise(cs, True, False)
+      return float(h.v_cruise_cluster_kph) * CV.KPH_TO_MPH
+    lp.speedLimit.assist.state = State.active if automatic else State.preActive
+    lp.speedLimit.resolver.speedLimitFinalLast = a * MPH
+    tick(10.)
+    lp.speedLimit.assist.state = State.active
+    lp.speedLimit.resolver.speedLimitFinalLast = b * MPH
+    assert tick(11.) == pytest.approx(b, abs=.04)
+    start = 11. + elapsed
+    tick(start, True)
+    speeds = [tick(start + i * .01) for i in range(1, frames)]
+    speeds.append(tick(start + frames * .01, False))
+    msg = custom.CarStateSP()
+    h.publish_sla_dismissal(msg)
+    return speeds, msg.zoompilot.cruiseSession
+
+  @parameterized.expand([(35, 45, Button.Type.decelCruise), (45, 35, Button.Type.accelCruise)])
+  def test_hold_consumed_once_and_next_distinct_limit_rearms(self, a, b, key):
+    self._engage(a)
+    self._feed(11., b, a)
+    self._feed(12., b, a)
+    samples, session = self._card_hold(a, b, key, 155)
+    assert samples[:49] == pytest.approx([b] * 49, abs=.04)
+    assert samples[49:] == pytest.approx([a] * 106, abs=.04)
+    assert self._feed(13., b, a, session=session)[0] == State.inactive
+    assert self._feed(14., b, a, valid=False)[0] == State.inactive
+    assert self._feed(18., b, a)[0] == State.inactive
+    self._feed(19., 40, a)
+    assert self._feed(20., 40, a) == (State.active, pytest.approx(40.))
+
+  # The stock imperial long press rounds 72.4 km/h down to the next 8 km/h grid point.
+  @parameterized.expand([(49, True, .2, 44.), (50, True, .2, 35.), (55, False, .2, 72. * CV.KPH_TO_MPH),
+                         (55, True, 4.5, 72. * CV.KPH_TO_MPH)])
+  def test_undo_boundaries_and_confirmed_changes(self, frames, automatic, elapsed, expected):
+    speeds, _ = self._card_hold(35, 45, Button.Type.decelCruise, frames, automatic=automatic, elapsed=elapsed)
+    assert speeds[-1] == pytest.approx(expected, abs=.04)
+
+  def test_sla_chime_releases_while_banner_remains(self):
+    events = self.p.events_sp
+    for event in (custom.OnroadEventSP.EventName.speedLimitActive, custom.OnroadEventSP.EventName.speedLimitChanged):
+      events.add(event)
+      alert, = events.create_alerts([ET.WARNING], [self.cp, car.CarState(), {}, False, 0, None])
+      assert events.alert_sound(self.cp, alert) == custom.SelfdriveStateSP.AudibleAlert.promptSingleHigh
+      events.clear()
+      assert events.alert_sound(self.cp, alert) == 0
+      assert events.alert_sound(platform(False)[0], alert) == alert.audible_alert

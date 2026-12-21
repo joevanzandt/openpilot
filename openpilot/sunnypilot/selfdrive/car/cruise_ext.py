@@ -4,6 +4,8 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import time
+
 import numpy as np
 
 from openpilot.cereal import custom
@@ -30,6 +32,8 @@ CruiseIntent = custom.CarStateZP.CruiseSession.CruiseIntent
 CRUISE_BUTTON_TIMER = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0,
                        ButtonType.setCruise: 0, ButtonType.resumeCruise: 0,
                        ButtonType.cancel: 0, ButtonType.mainCruise: 0}
+
+SLA_UNDO_WINDOW = 5.  # seconds from the actual automatic setpoint handoff
 
 V_CRUISE_MIN = 8
 V_CRUISE_MAX = 145
@@ -105,6 +109,12 @@ class VCruiseHelperSP:
     self.req_plus = False
     self.req_minus = False
     self._sla_confirm_presses: set[int] = set()
+    self._undo_from: float | None = None
+    self._undo_until = 0.
+    self._undo_button: int | None = None
+    self._consumed_button: int | None = None
+    self._dismissed_kph: float | None = None
+    self._undo_allowed = False
 
   @property
   def pcm_cruise_speed(self) -> bool:
@@ -173,6 +183,7 @@ class VCruiseHelperSP:
     update_manual_button_timers(CS, self.enable_button_timers)
     self.update_icbm_latch(CS, enabled)
     if self.sunny_sla:
+      self._track_sla_undo(CS, enabled)
       # Decide at button-down. A press already in progress when the prompt opens
       # keeps its usual manual increment, even if it is released during the prompt.
       for b in CS.buttonEvents:
@@ -202,12 +213,76 @@ class VCruiseHelperSP:
     self.update_cruise_arbiter(CS, enabled)
     return enabled
 
+  def _track_sla_undo(self, CS, enabled: bool) -> None:
+    # The 100 Hz button owner also owns long-press repeats. Never turn a
+    # press that began before the automatic adjustment into an undo.
+    self._undo_allowed = (enabled and CS.cruiseState.available and not CS.cruiseState.standstill and
+                          not CS.brakePressed and not CS.gasPressed and
+                          not any(b.pressed and b.type.raw == ButtonType.cancel for b in CS.buttonEvents))
+    if not enabled or not CS.cruiseState.available or self.sla_state == SpeedLimitAssistState.disabled:
+      self._dismissed_kph = None
+    if (not self._undo_allowed or self.sla_state != SpeedLimitAssistState.active or
+        self.update_speed_limit_final_last_changed or time.monotonic() >= self._undo_until or
+        self.v_cruise_kph != round(self.speed_limit_final_last_kph, 1)):
+      self._undo_from = None
+      self._undo_button = None
+
+    for b in CS.buttonEvents:
+      key = b.type.raw
+      if not b.pressed or key not in RECONCILE_BUTTONS:
+        continue
+      if self._consumed_button == key:
+        self._consumed_button = None
+      if self._undo_from is not None:
+        opposite = ButtonType.decelCruise if self._undo_from < self.v_cruise_kph else ButtonType.accelCruise
+        if key == opposite and self._undo_button is None:
+          self._undo_button = key
+        else:
+          self._undo_from = None
+          self._undo_button = None
+
+  def handle_sla_hold(self, key: int, long_press: bool) -> bool:
+    if self._consumed_button == key:
+      return True  # consume every repeat until a new button-down
+    if self._undo_from is None or self._undo_button != key or not long_press:
+      self._undo_from = None
+      self._undo_button = None
+      self._dismissed_kph = None
+      return False
+
+    self._set_setpoint(self._undo_from)
+    self._dismissed_kph = self.v_cruise_kph
+    self._undo_from = None
+    self._undo_button = None
+    self._consumed_button = key
+    return True
+
+  def publish_sla_dismissal(self, cs_sp) -> None:
+    # This platform has no active arbiter. Use its existing card-to-planner
+    # dismissal signal so the 20 Hz planner need not infer a hold from samples.
+    if self.sunny_sla and self._dismissed_kph is not None:
+      session = cs_sp.zoompilot.cruiseSession
+      session.state = SpeedLimitAssistState.inactive
+      session.lastIntent = CruiseIntent.dismiss
+      session.vCap = float(self._dismissed_kph * CV.KPH_TO_MS)
+
   def update_speed_limit_assist_v_cruise_non_pcm(self) -> None:
     if not self.sunny_sla:
       return  # the arbiter updates the setpoint in update_cruise_arbiter
     if self.sla_state in SESSION_ACTIVE_STATES and (self.prev_sla_state not in SESSION_ACTIVE_STATES or
                                                     self.update_speed_limit_final_last_changed):
+      before = self.v_cruise_kph
       self.v_cruise_kph = np.clip(round(self.speed_limit_final_last_kph, 1), self.v_cruise_min, V_CRUISE_MAX)
+      automatic = self.prev_sla_state == SpeedLimitAssistState.active or (
+        self.prev_sla_state == SpeedLimitAssistState.inactive and self._dismissed_kph is not None)
+      if (automatic and self._undo_allowed and self.update_speed_limit_final_last_changed and
+          self.v_cruise_min <= before <= V_CRUISE_MAX and before != self.v_cruise_kph and
+          not any(self.enable_button_timers[k] for k in RECONCILE_BUTTONS)):
+        self._undo_from = float(before)
+        self._undo_until = time.monotonic() + SLA_UNDO_WINDOW
+      self._dismissed_kph = None
+    elif self.sla_state == SpeedLimitAssistState.preActive:
+      self._dismissed_kph = None
 
     self.prev_sla_state = self.sla_state
     self.prev_speed_limit_final_last_kph = self.speed_limit_final_last_kph

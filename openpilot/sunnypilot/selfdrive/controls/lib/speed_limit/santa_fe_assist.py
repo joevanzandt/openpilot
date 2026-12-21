@@ -1,13 +1,16 @@
 """Confirmation policy for the Santa Fe Hybrid with an openpilot-owned set speed."""
 import time
 
+from openpilot.cereal import custom
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import OffsetType
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import (
-  CRUISE_BUTTONS_MINUS, CRUISE_BUTTONS_PLUS, PRE_ACTIVE_GUARD_PERIOD, SpeedLimitAssist, SpeedLimitAssistState as State,
+  CRUISE_BUTTONS_MINUS, CRUISE_BUTTONS_PLUS, PRE_ACTIVE_GUARD_PERIOD, SpeedLimitAssist, SpeedLimitAssistState as State, SpeedLimitSource,
 )
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SANTA_FE_MAP_TIMEOUT
 
+CruiseIntent = custom.CarStateZP.CruiseSession.CruiseIntent
 AUTO_STEP = 10. * CV.MPH_TO_MS
 REPEAT_WINDOW = 5.  # seconds since the previous accepted change
 PLUS = sum(1 << b for b in CRUISE_BUTTONS_PLUS)
@@ -24,6 +27,13 @@ class SantaFeSpeedLimitAssist(SpeedLimitAssist):
     self.resolver = resolver
     self._previous_target = 0.
     self._previous_preview = False
+    self._candidate: tuple[int, float, float, float] | None = None
+    self._auto_from: float | None = None
+    self._correction_allowed = False
+    self._automatic_change = False
+    self._dismissed: float | None = None
+    self._dismiss_seen = False
+    self._override = False
     self._last_change = -float("inf")
     self._pressed = 0
     self._sample_time = 0.
@@ -48,28 +58,80 @@ class SantaFeSpeedLimitAssist(SpeedLimitAssist):
 
   @property
   def v_cruise_cluster_changed(self) -> bool:
-    # If a new limit arrives on the same frame as card's acknowledgement of the last
-    # target, run the repeat check. Otherwise retain the upstream state transitions.
-    if self.state == State.active and self.speed_limit_changed and abs(self.v_cruise_cluster - self._previous_target) <= SETPOINT_EPS:
+    # Card acknowledging our own setpoint must not interrupt the active session
+    # or fire a duplicate activation chime.
+    if self.state == State.active and abs(self.v_cruise_cluster - self._previous_target) <= SETPOINT_EPS:
       return False
     return super().v_cruise_cluster_changed
 
-  @property
-  def apply_confirm_speed_threshold(self) -> bool:
-    current = self.v_cruise_cluster
-    if abs(current - self._previous_target) <= SETPOINT_EPS:
-      current = self._previous_target  # recover the exact target before card's rounding
+  def _baseline(self, cluster: float) -> float:
+    # Recover the exact target before card's rounding, unless the driver undid it.
+    reference = self._previous_target if self._dismissed is None else self._dismissed
+    if abs(cluster - reference) <= SETPOINT_EPS:
+      return reference
+    return cluster
+
+  def _needs_press(self, current: float, target: float) -> bool:
+    change = abs(target - current)
+    if change <= SETPOINT_EPS:
+      return False
+    if self._pressed or self._override:
+      return True
+    if target > current and (self._previous_preview or self.resolver.using_map_preview):
+      return True
     step = AUTO_STEP
     if self.resolver.offset_type == OffsetType.percentage:
       step *= 1. + self.resolver.offset_value / 100.
-    change = abs(self._speed_limit_final_last - current)
-    if change <= SETPOINT_EPS:
-      return False
-    # If a preview disappears or its source changes before the zone arrives,
-    # do not automatically raise cruise back to the old limit, even after 5 s.
-    if (self._previous_preview or self.resolver.using_map_preview) and self._speed_limit_final_last > current:
+    if change > step + WIRE_EPS:
       return True
-    return bool(self._pressed or time.monotonic() - self._last_change < REPEAT_WINDOW or change > step + WIRE_EPS)
+    # The only exception to the repeat guard is an exact downward correction
+    # of our own automatic increase, with the increased setting still in effect.
+    correction = (self._correction_allowed and self._auto_from is not None and target < current and
+                  abs(target - self._auto_from) <= WIRE_EPS and abs(current - self._previous_target) <= SETPOINT_EPS)
+    return not correction and time.monotonic() - self._last_change < REPEAT_WINDOW
+
+  @property
+  def apply_confirm_speed_threshold(self) -> bool:
+    return self._needs_press(self._baseline(self.v_cruise_cluster), self._speed_limit_final_last)
+
+  def prepare(self, session, long_enabled: bool, override: bool, cluster: float) -> None:
+    self._override = override
+    if not long_enabled or not self.enabled or override or self._pressed:
+      self._correction_allowed = False
+    if session.lastIntent != CruiseIntent.dismiss:
+      self._dismiss_seen = False
+    if not long_enabled or not self.enabled:
+      self._dismissed = None
+    elif (session.lastIntent == CruiseIntent.dismiss and not self._dismiss_seen and self.state in (State.active, State.inactive)
+          and abs(session.vCap - cluster) <= SETPOINT_EPS and abs(cluster - self._previous_target) > SETPOINT_EPS):
+      # Card consumed an undo hold. Suspend SLA for this one target, even
+      # through a temporary map outage. A manual adjustment ends this exception.
+      self._dismiss_seen = True
+      self._dismissed = self._auto_from if self._auto_from is not None and abs(cluster - self._auto_from) <= SETPOINT_EPS else cluster
+      self._correction_allowed = False
+      self.state = State.inactive
+    if self._dismissed is not None and abs(cluster - self._dismissed) > SETPOINT_EPS:
+      self._dismissed = None
+
+  def defer_map_rise(self, sm) -> bool:
+    # Executed after source selection but before the resolver publishes a target.
+    # Never postpone a prompt (especially one just inside the five-second window).
+    r = self.resolver
+    current = self._baseline(sm['carState'].vCruiseCluster * CV.KPH_TO_MS)
+    target = r.speed_limit + r.speed_limit_offset
+    prior, self._candidate = self._candidate, None
+    if (not sm['carControl'].enabled or not self.enabled or
+        (self.state != State.active and self._dismissed is None) or r.source != SpeedLimitSource.map or
+        r.speed_limit_last <= 0. or target <= current + SETPOINT_EPS or
+        abs(target - self._previous_target) <= WIRE_EPS or self._needs_press(current, target)):
+      return False
+
+    stamp = sm.logMonoTime['liveMapDataSP']
+    candidate = (stamp, r.speed_limit, target, current)
+    if prior is not None and candidate[1:] == prior[1:] and 0 < stamp - prior[0] < SANTA_FE_MAP_TIMEOUT * 1e9:
+      return False
+    self._candidate = candidate
+    return True
 
   def _update_non_pcm_long_confirmed_state(self) -> bool:
     if self.state == State.preActive and self._speed_limit <= 0.:
@@ -106,25 +168,51 @@ class SantaFeSpeedLimitAssist(SpeedLimitAssist):
     return False
 
   def update_state_machine_non_pcm_long(self):
+    self._automatic_change = False
+    changed = self.speed_limit_changed
+    if not self.enabled or not self.long_enabled:
+      self._dismissed = None
+    if self._dismissed is not None:
+      if not changed:
+        if self._speed_limit > 0.:
+          self._previous_preview = self.resolver.using_map_preview
+        return False, False
+      # Evaluate the next distinct limit against the restored cruise setting.
+      self._previous_target = self._dismissed
+      self._dismissed = None
+      self.state = State.active
     previous = self.state
     target = self._speed_limit_final_last
-    changed = self.speed_limit_changed
     new_prompt = changed or self.v_cruise_cluster_changed or (self._speed_limit > 0.) != (self.speed_limit_prev > 0.)
     if previous == State.preActive and new_prompt:
       self._start_prompt()
 
     enabled, active = super().update_state_machine_non_pcm_long()
+    if (self.state in (State.disabled, State.preActive) or self._pressed or self._override or
+        (self.v_cruise_cluster_changed and abs(self.v_cruise_cluster - self._previous_target) > SETPOINT_EPS)):
+      self._correction_allowed = False
     if self.state == State.disabled:
       self._last_change = -float("inf")
     elif self.state == State.preActive and previous != State.preActive:
       self._start_prompt()
     elif active and (previous == State.preActive or (previous == State.active and changed)):
       if abs(self.v_cruise_cluster - target) > SETPOINT_EPS:
+        current = self._baseline(self.v_cruise_cluster)
+        self._automatic_change = previous == State.active
+        self._auto_from = current if self._automatic_change else None
+        self._correction_allowed = self._automatic_change and target > current
         self._last_change = time.monotonic()
     if self._speed_limit > 0.:
       self._previous_preview = self.resolver.using_map_preview
     self._previous_target = target
     return enabled, active
+
+  def update_events(self, events_sp) -> None:
+    # An offset-only adjustment can move the target without changing the sign.
+    if self._automatic_change:
+      self.update_active_event(events_sp)
+    else:
+      super().update_events(events_sp)
 
   def _start_prompt(self) -> None:
     self._prompt_start = time.monotonic()

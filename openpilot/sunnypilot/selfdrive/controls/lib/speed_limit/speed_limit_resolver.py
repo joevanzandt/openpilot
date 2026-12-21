@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 import math
 import time
+from collections.abc import Callable
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import custom
@@ -256,13 +257,18 @@ class SpeedLimitResolver:
 
     return speed_limit, distance, source
 
-  def update(self, v_ego: float, sm: messaging.SubMaster) -> None:
+  def update(self, v_ego: float, sm: messaging.SubMaster, *, defer_rise: Callable[[messaging.SubMaster], bool] | None = None) -> None:
     self.v_ego = v_ego
     self.update_params()
 
     self.speed_limit, self.distance, self.source = self._resolve_limit_sources(sm)
     self.speed_limit_offset = self._get_speed_limit_offset()
 
+    if defer_rise is not None and defer_rise(sm):
+      # Hold the complete previous solution so neither the planner nor card
+      # can act on a single uncorroborated map increase.
+      self.speed_limit = self.speed_limit_last
+      self.speed_limit_offset = self.speed_limit_final_last - self.speed_limit_last
     self.update_speed_limit_states()
 
     self.frame += 1

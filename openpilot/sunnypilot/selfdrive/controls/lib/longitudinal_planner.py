@@ -105,7 +105,14 @@ class LongitudinalPlannerSP:
     self.scc.update(sm, long_enabled and scc_actionable, long_override, v_ego, a_ego, v_cruise)
 
     # Speed Limit Resolver
-    self.resolver.update(v_ego, sm)
+    if self.sunny_sla is None:
+      self.resolver.update(v_ego, sm)
+    else:
+      # Pair the release toggle from plannerd with the same selfdrived sample's held buttons.
+      sample_time = sm.logMonoTime['selfdriveStateSP'] / 1e9 if sm.valid['selfdriveStateSP'] else 0.
+      self.sunny_sla.sample_buttons(sm['selfdriveStateSP'].buttonsPressed, sample_time)
+      self.sunny_sla.prepare(sm['carStateSP'].zoompilot.cruiseSession, long_enabled, long_override, v_cruise_cluster)
+      self.resolver.update(v_ego, sm, defer_rise=self.sunny_sla.defer_map_rise)
 
     # Speed Limit Assist
     sla = self._sla_owner(icbm)
@@ -114,10 +121,6 @@ class LongitudinalPlannerSP:
       self.sla = sla
     if self.sunny_sla is None:
       self.sla_mirror.session = sm['carStateSP'].zoompilot.cruiseSession
-    else:
-      # Pair the release toggle from plannerd with the same selfdrived sample's held buttons.
-      sample_time = sm.logMonoTime['selfdriveStateSP'] / 1e9 if sm.valid['selfdriveStateSP'] else 0.
-      self.sunny_sla.sample_buttons(sm['selfdriveStateSP'].buttonsPressed, sample_time)
     has_speed_limit = self.resolver.speed_limit_valid or self.resolver.speed_limit_last_valid
     self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)
