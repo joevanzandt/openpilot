@@ -7,6 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 import math
 import time
 from collections.abc import Callable
+from typing import NamedTuple
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import custom
@@ -27,6 +28,15 @@ ALL_SOURCES = tuple(SpeedLimitSource.schema.enumerants.values())
 # The map publisher runs at 1 Hz. Match the GPS fuser's two-second fix timeout
 # and never project an old distance through a prolonged publisher outage.
 SANTA_FE_MAP_TIMEOUT = 2.0
+
+
+class MapNotice(NamedTuple):
+  stamp: int
+  current: float
+  ahead: float
+  target: float
+  distance: float
+  seconds: float
 
 
 class SpeedLimitResolver:
@@ -59,6 +69,8 @@ class SpeedLimitResolver:
 
     self._gps_location_service = get_gps_location_service(self.params)
     self._map_approach: tuple[float, float, float] | None = None
+    # Informational only. The advance tone never selects or delays a target.
+    self.map_notice: MapNotice | None = None
     self._map_stamp = 0
     self._gps_stamp = 0
     self.limit_solutions = {}  # Store for speed limit solutions from different sources
@@ -119,13 +131,13 @@ class SpeedLimitResolver:
       self.offset_type = self.params.get("SpeedLimitOffsetType", return_default=True)
       self.offset_value = self.params.get("SpeedLimitValueOffset", return_default=True)
 
-  def _get_speed_limit_offset(self) -> float:
+  def _get_speed_limit_offset(self, limit: float | None = None) -> float:
     if self.offset_type == OffsetType.off:
       return 0
     elif self.offset_type == OffsetType.fixed:
       return float(self.offset_value * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS))
     elif self.offset_type == OffsetType.percentage:
-      return float(self.offset_value * 0.01 * self.speed_limit)
+      return float(self.offset_value * 0.01 * (self.speed_limit if limit is None else limit))
     else:
       raise NotImplementedError("Offset not supported")
 
@@ -151,6 +163,7 @@ class SpeedLimitResolver:
     return self.source == SpeedLimitSource.map and self._map_approach is not None
 
   def _process_santa_fe_map(self, sm: messaging.SubMaster) -> None:
+    self.map_notice = None
     previous = self._map_approach
     self._map_approach = None
     gps = self._gps_location_service
@@ -173,14 +186,20 @@ class SpeedLimitResolver:
       return
     self.limit_solutions[SpeedLimitSource.map] = current
 
-    # A zero distance can mean missing coordinates. Only preview a reduction
-    # from a known zone, even when travelling faster than both mapped limits.
+    # A zero distance can mean missing coordinates. Predict the decision point
+    # for audio only. For an increase the earliest possible point is the sign.
     reported = data.speedLimitAheadDistance
-    if not (data.speedLimitAheadValid and 0. < ahead < current and math.isfinite(reported) and reported > 0.
+    if not (data.speedLimitAheadValid and math.isfinite(ahead) and ahead > 0. and math.isfinite(reported) and reported > 0.
             and math.isfinite(self.v_ego) and self.v_ego >= 0.):
       return
 
     remaining = max(0., reported - self.v_ego * map_age)
+    if self.v_ego > 0. and ahead != current:
+      lead = (ahead**2 - self.v_ego**2) / (2. * self._adapt_acc) if ahead < current and self.v_ego > ahead else 0.
+      self.map_notice = MapNotice(map_stamp, current, ahead, ahead + self._get_speed_limit_offset(ahead),
+                                  reported, (remaining - lead) / self.v_ego)
+    if ahead >= current:
+      return
     # Keep a corroborated reduction as the car slows. Recomputing the braking
     # distance alone could switch back to the higher limit before the sign.
     if previous is not None and previous[:2] == (current, ahead) and reported <= previous[2]:

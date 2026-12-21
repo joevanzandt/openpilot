@@ -1,6 +1,6 @@
 # Santa Fe Hybrid · Speed Limit Assist
 
-**Experimental branch for disconnected bench testing.** This revision extends the lookahead build at `ede1dbe44008` on the same branch. It has no vehicle validation. Leave the device disconnected from the vehicle.
+**Experimental branch for disconnected bench testing.** This revision extends the lookahead build at `9a1860ecea4d` on the same branch. It has no vehicle validation. Leave the device disconnected from the vehicle.
 
 ## When a new limit arrives
 
@@ -16,7 +16,8 @@ A speed limit can be wrong or arrive late. The five-second check cannot judge wh
 ## Ignoring a prompt and changing cruise manually
 
 - Initial engagement still follows the original checks. If a prompt expires without a manual adjustment, cruise stays at the existing setting. Only that posted limit is skipped, even if the map drops out and returns or the offset changes. The next distinct limit is evaluated against the retained setting, including the usual step, timing, preview and map checks. There is no delayed acceptance of the ignored proposal.
-- If you move the cruise setting away from the assisted target, a fresh matching confirmation is required to return to automatic changes during that engagement. Ignoring a later prompt does not cancel that choice. If a new sign already matches your displayed setting, cruise stays manual until a different target offers a direction to confirm. Disengaging ends the session.
+- Moving cruise away from the assisted target suspends automatic changes. You can confirm a new proposal or use the cruise buttons to return to the current assisted setting. Release the button on the displayed set speed, including the offset. For example, a 55 mph limit at +13% gives 62.15 mph, displayed as 62 mph. Returning to 62 restores the normal assisted setpoint at the device’s internal precision. The next eligible change can proceed automatically. The step, timing and map checks still apply.
+- A matching sign alone, holding a button through the target, an unverified release, a map outage or an approaching lower zone cannot reengage automation this way. An expired prompt leaves the manual override in place. Disengaging ends the session.
 - At +13%, a 45 mph zone gives a 50.85 mph target. Ignore a proposed 65 mph zone and cruise stays at 50.85 mph before rounding. A later 55 mph zone gives 62.15 mph, a change of 11.30 mph. It can qualify automatically after two map readings. If you manually chose 52 mph, the same 55 mph zone requires confirmation.
 
 ## Automatic increases and one-change undo
@@ -25,7 +26,12 @@ A speed limit can be wrong or arrive late. The five-second check cannot judge wh
 - For example, one 45 mph reading between 35 mph readings leaves cruise at 35. Two matching 45 mph readings can raise it to 45. A prompt correction to 35 restores 35. A subsequent 40 or 55 instead of that exact correction requires a fresh press inside five seconds.
 - After an automatic change, begin and complete a fresh opposite-direction hold before five seconds have elapsed. Hold **DOWN** after an increase or **UP** after a decrease for the normal long-press interval (50 control ticks, about half a second). This restores the prior cruise setting once. Continued holding and release add no further steps. Undoing a decrease can increase cruise above the newly reported limit.
 - The same target stays dismissed through a temporary map outage. A distinct limit is evaluated against the restored setting with the usual size, timing, preview and confirmation rules. A manual adjustment or disengagement still has its usual effect. No undo is armed on engagement, a driver confirmation, a prior held press or at cruise standstill. Taps, same-direction holds and holds outside the window keep their usual functions.
-- An automatic adjustment requests a single high chime. The sound request ends before the five-second banner so a quick correction can request another chime. Quiet Mode and higher-priority alerts still take precedence. Sound output and physical button timing require separate hardware checks.
+
+## Speed limit sounds
+
+- A low tone can announce an eligible automatic change when two fresh map messages agree on the approaching limit and the distance is decreasing. The cue is requested once, about 0.65 to 2 seconds before the estimated decision point. For a decrease that point can come before the sign. For a rise it is the sign itself, followed by the existing check for two current map readings.
+- The advance cue alone never opens a prompt or changes cruise. A confirmation prompt still uses its normal low tone and direction arrow. A sudden change without a reliable preview can go straight to the high tone. A revised forecast or driver input can cancel an anticipated change.
+- Activation and automatic changes request the high tone. The sound system can pick up the request for an extra 0.2 seconds while the alert remains selected. The banner lasts longer. Quiet Mode and higher-priority alerts still take precedence. The sound can be missed. Never rely on hearing either tone to determine the current speed or limit.
 
 ## Anticipating a lower mapped limit
 
@@ -59,6 +65,7 @@ The switch is fixed per drive. It requires the Hyundai 2022–23 Santa Fe Hybrid
 | Same map reading 0.5 seconds later at 55 mph | About 310 ft remain. The lower limit is eligible |
 | 45 mph with a 55 mph zone ahead | Wait for 55 mph to become current |
 | Manual tap from 35 mph to 36 mph, then 45 mph a quarter-second later | Keep the manual setting and prompt |
+| Manual tap back to 35 mph in the same 35 mph zone, then a 45 mph zone | Reengage on release and accept the next increase if eligible |
 
 ## Validation boundary
 

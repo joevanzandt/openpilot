@@ -8,10 +8,13 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Offse
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import (
   CRUISE_BUTTONS_MINUS, CRUISE_BUTTONS_PLUS, PRE_ACTIVE_GUARD_PERIOD, SpeedLimitAssist, SpeedLimitAssistState as State, SpeedLimitSource,
 )
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SANTA_FE_MAP_TIMEOUT
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import MapNotice, SANTA_FE_MAP_TIMEOUT
 
+Event = custom.OnroadEventSP.EventName
 CruiseIntent = custom.CarStateZP.CruiseSession.CruiseIntent
 AUTO_STEP = 10. * CV.MPH_TO_MS
+NOTICE_MIN = 0.65  # allow the 0.46 s low sound to finish
+NOTICE_MAX = 2.0  # seconds before the predicted decision
 REPEAT_WINDOW = 5.  # seconds since the previous accepted change
 PLUS = sum(1 << b for b in CRUISE_BUTTONS_PLUS)
 MINUS = sum(1 << b for b in CRUISE_BUTTONS_MINUS)
@@ -35,6 +38,12 @@ class SantaFeSpeedLimitAssist(SpeedLimitAssist):
     self._dismissed_limit = 0.
     self._prompt_from = 0.
     self._manual = False
+    self._manual_direction = 0
+    self._manual_until = 0.
+    self._last_toggle = 0
+    self._approach: MapNotice | None = None
+    self._approaching = False
+    self._notice_given = False
     self._dismiss_seen = False
     self._override = False
     self._last_change = -float("inf")
@@ -181,10 +190,47 @@ class SantaFeSpeedLimitAssist(SpeedLimitAssist):
       self._down = 0
     return False
 
+  def _manual_target_selected(self, moved: bool, changed: bool, released: int) -> bool:
+    # A new sign matching a stationary setpoint must never clear an override.
+    # Require a setpoint movement and the corresponding fresh button release.
+    # The two messages can arrive a planner frame apart. A held button passing
+    # through the target does not count until it is released on that setting.
+    now = time.monotonic()
+    if (not self._manual or self._state_prev != State.inactive or self.state != State.inactive or changed or self._override or
+        self._speed_limit <= 0. or self.speed_limit_prev <= 0. or self.resolver.using_map_preview or
+        self._previous_preview or not 0. <= now - self._sample_time <= 2 * DT_MDL):
+      self._manual_direction = 0
+      return False
+
+    # Compare card's actual 0.1 km/h settings in display units. At half-unit
+    # ties two adjacent settings can round to the same digit. A full step away
+    # must still count as manual, even when both display the same number.
+    target_kph = round(self._speed_limit_final_last * CV.MS_TO_KPH, 1)
+    selected_kph = round(self.v_cruise_cluster * CV.MS_TO_KPH, 1)
+    scale = 1. if self.is_metric else CV.KPH_TO_MPH
+    step_kph = 1. if self.is_metric else round(CV.MPH_TO_KPH, 1)
+    if round(selected_kph * scale) != round(target_kph * scale) or round(abs(selected_kph - target_kph), 1) >= step_kph:
+      self._manual_direction = 0
+      return False
+    if moved:
+      self._manual_direction = PLUS if self.v_cruise_cluster > self.v_cruise_cluster_prev else MINUS
+      self._manual_until = now + 2 * DT_MDL
+    if self._pressed and self._pressed.bit_count() == 1 and self._pressed & self._manual_direction:
+      self._manual_until = now + 2 * DT_MDL
+    elif self._pressed or now > self._manual_until:
+      self._manual_direction = 0
+    if released:
+      match = not self._pressed and released.bit_count() == 1 and bool(released & self._manual_direction)
+      self._manual_direction = 0
+      return match
+    return False
+
   def update_state_machine_non_pcm_long(self):
     self._automatic_change = False
     changed = self.speed_limit_changed
-    manual_change = False
+    manual_change = moved = False
+    released = self._toggle ^ self._last_toggle
+    self._last_toggle = self._toggle
     if not self.enabled or not self.long_enabled:
       self._dismissed = None
       self._manual = False
@@ -201,6 +247,15 @@ class SantaFeSpeedLimitAssist(SpeedLimitAssist):
         self._correction_allowed = False
         if self.state == State.active:
           self.state = State.inactive
+
+    if self._manual_target_selected(moved, changed, released):
+      # Use the same active handoff as a matching initial engagement. No new
+      # sign was accepted here, so preserve the repeat timer and never arm undo.
+      self._manual = False
+      self._correction_allowed = False
+      self.state = State.active
+      self._previous_target = self._speed_limit_final_last
+      return True, True
 
     if self._dismissed is not None:
       if not changed or abs(self._speed_limit - self._dismissed_limit) <= WIRE_EPS:
@@ -220,7 +275,7 @@ class SantaFeSpeedLimitAssist(SpeedLimitAssist):
     enabled, active = super().update_state_machine_non_pcm_long()
     if self._manual and self.state == State.preActive and self.target_set_speed_confirmed:
       # No button direction is available when the displayed speeds coincide.
-      # Stay manual and wait for a different target with a confirmable prompt.
+      # A coincidental match does not count as the driver's selection.
       self.state = State.inactive
       enabled, active = False, False
     if (self.state in (State.disabled, State.preActive) or self._pressed or self._override or
@@ -249,12 +304,37 @@ class SantaFeSpeedLimitAssist(SpeedLimitAssist):
     self._previous_target = target
     return enabled, active
 
+  def _advance_notice(self) -> bool:
+    # Confirm an approaching zone on consecutive map publications. Re-reading
+    # the same message cannot corroborate it or produce repeated tones.
+    notice = self.resolver.map_notice
+    if (notice is None or self.resolver.source != SpeedLimitSource.map or self.resolver.using_map_preview or
+        self._candidate is not None or self._manual or (self.state != State.active and self._dismissed is None)):
+      self._approach = None
+      self._approaching = self._notice_given = False
+      return False
+    prior, self._approach = self._approach, notice
+    if (prior is None or abs(notice.current - prior.current) > WIRE_EPS or abs(notice.ahead - prior.ahead) > WIRE_EPS or
+        abs(notice.target - prior.target) > WIRE_EPS or not 0 <= notice.stamp - prior.stamp < SANTA_FE_MAP_TIMEOUT * 1e9):
+      self._approaching = self._notice_given = False
+    elif notice.stamp > prior.stamp:
+      self._approaching = notice.distance < prior.distance
+    current = self._baseline(self.v_cruise_cluster)
+    if (not self._approaching or self._notice_given or not NOTICE_MIN <= notice.seconds <= NOTICE_MAX or
+        abs(notice.target - current) <= SETPOINT_EPS or self._needs_press(current, notice.target)):
+      return False
+    self._notice_given = True
+    return True
+
   def update_events(self, events_sp) -> None:
+    notice = self._advance_notice()
     # An offset-only adjustment can move the target without changing the sign.
     if self._automatic_change:
       self.update_active_event(events_sp)
     else:
       super().update_events(events_sp)
+      if notice and self.state == self._state_prev:
+        events_sp.add(Event.speedLimitPending)
 
   def _start_prompt(self) -> None:
     self._prompt_start = time.monotonic()

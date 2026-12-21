@@ -4,6 +4,8 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import time
+
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
@@ -75,18 +77,36 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleLow, .1)
 
 
+def speed_limit_pending_alert(CP, CS, sm, metric, soft_disable_time, personality) -> Alert:
+  if use_sunnypilot_sla(CP):
+    # Audio-only advance notice. Never show a confirmation arrow or change SLA state.
+    return Alert("", "", AlertStatus.normal, AlertSize.none, Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleLow, .2)
+  return Alert("Auto adjusting to last speed limit", "", AlertStatus.normal, AlertSize.small,
+               Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleHigh, 5.)
+
+
 class EventsSP(EventsWithZP, EventsBase):
   def __init__(self):
     super().__init__()
     self.event_counters = dict.fromkeys(EVENTS_SP.keys(), 0)
+    self._sla_tone: int | None = None
+    self._sla_tone_until = 0.
 
   def alert_sound(self, CP, alert) -> int:
-    # Keep the five-second banner, but release the one-shot sound when its
-    # event ends. Otherwise soundd merges a quick correction into the first beep.
-    if alert.audible_alert == AudibleAlertSP.promptSingleHigh and use_sunnypilot_sla(CP):
+    # The high-tone event may last only one 20 Hz planner frame. Give
+    # soundd several chances to see it while the same alert is selected.
+    # Never queue a tone behind a more important warning or replay the banner.
+    if use_sunnypilot_sla(CP) and alert.audible_alert == AudibleAlertSP.promptSingleHigh:
       for event in (EventNameSP.speedLimitChanged, EventNameSP.speedLimitActive):
-        if alert.alert_type == f"{EVENT_NAME_SP[event]}/{ET.WARNING}" and event not in self.names:
-          return AudibleAlert.none
+        if alert.alert_type == f"{EVENT_NAME_SP[event]}/{ET.WARNING}":
+          now = time.monotonic()
+          if event in self.names:
+            self._sla_tone = event
+            self._sla_tone_until = now + .2
+          if self._sla_tone != event or now >= self._sla_tone_until:
+            return AudibleAlert.none
+          return alert.audible_alert
+    self._sla_tone = None
     return alert.audible_alert
 
   def get_events_mapping(self) -> dict[int, dict[str, Alert | AlertCallbackType]]:
@@ -237,11 +257,7 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventNameSP.speedLimitPending: {
-    ET.WARNING: Alert(
-      "Auto adjusting to last speed limit",
-      "",
-      AlertStatus.normal, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleHigh, 5.),
+    ET.WARNING: speed_limit_pending_alert,
   },
 
   EventNameSP.e2eChime: {
