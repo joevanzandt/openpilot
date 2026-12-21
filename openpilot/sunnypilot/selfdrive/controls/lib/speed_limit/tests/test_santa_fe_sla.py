@@ -404,6 +404,106 @@ class TestSantaFeSLA(OpenpilotTestCase):
                  r.speed_limit_valid or r.speed_limit_last_valid, r.distance, self.p.events_sp)
     return sla.state, r.speed_limit_final_last / MPH
 
+  def _percent(self, value):
+    self.params.put("SpeedLimitOffsetType", int(OffsetType.percentage), block=True)
+    self.params.put("SpeedLimitValueOffset", value, block=True)
+    self.p.resolver.offset_type, self.p.resolver.offset_value = OffsetType.percentage, value
+
+  @parameterized.expand([(55., 55.000005), (55.000005, 55.)])
+  def test_two_adjacent_map_values_agree_at_percentage_boundary(self, first, second):
+    self._percent(13)
+    self._engage(45, 50.85)
+    rounded = round(50.85 * CV.MPH_TO_KPH, 1) * CV.KPH_TO_MPH
+    assert self._feed(11., first, rounded) == (State.active, pytest.approx(50.85))
+    first_raw = self.p.sla._candidate[1]
+    assert self._feed(12., second, rounded) == (State.active, pytest.approx(62.15))
+    assert first_raw != self.p.resolver.speed_limit
+    assert self.p.sla._automatic_change
+    published = self.p.resolver.speed_limit_final_last
+    assert self._feed(13., first, 62.15)[0] == State.active
+    assert self.p.resolver.speed_limit_final_last == published
+    assert not self.p.events_sp.names
+
+  def test_distinct_map_values_still_need_a_pair_and_do_not_widen_the_step(self):
+    self._percent(13)
+    self._engage(45, 50.85)
+    assert self._feed(11., 55, 50.85)[1] == pytest.approx(50.85)
+    assert self._feed(12., 54.99, 50.85)[1] == pytest.approx(50.85)
+    assert self._feed(13., 55.01, 50.85)[0] == State.preActive
+
+  def _expire(self, limit, cluster):
+    for i in range(101):
+      state = self._feed(11. + .05 * i, limit, cluster, stamp=11. + i // 20)[0]
+      assert state == (State.preActive if i < 100 else State.inactive)
+
+  def test_timeout_keeps_actual_baseline_and_waits_for_two_fresh_map_rises(self):
+    self._percent(13)
+    self._engage(45, 50.85)
+    rounded = round(50.85 * CV.MPH_TO_KPH, 1) * CV.KPH_TO_MPH
+    self._expire(65, rounded)
+    assert self._feed(17., 65, rounded, valid=False)[0] == State.inactive
+    assert self._feed(18., 65, rounded)[0] == State.inactive
+    assert self._feed(19., 55, rounded)[0] == State.inactive
+    assert self._feed(19.5, 55, rounded, stamp=19.)[0] == State.inactive
+    assert self._feed(20., 55, rounded) == (State.active, pytest.approx(62.15))
+    assert self.p.sla._automatic_change and len(self.p.events_sp.names) == 1
+    assert self._feed(21., 60, 62.15)[0] == State.preActive
+
+  def test_timeout_skips_same_sign_even_if_offset_changes(self):
+    self._engage(45)
+    self._expire(60, 45)
+    self._percent(-10)
+    assert self._feed(17., 60, 45)[0] == State.inactive
+    assert self._feed(18., 60, 45)[0] == State.inactive
+    assert self._feed(19., 40, 45) == (State.active, pytest.approx(36.))
+
+  def test_timeout_does_not_approve_a_large_step_from_retained_speed(self):
+    self._engage(35)
+    self._expire(55, 35)
+    assert self._feed(17., 50, 35)[0] == State.preActive
+    assert self._feed(18., 50, 35)[0] == State.preActive
+
+  def test_ignored_initial_prompt_only_skips_that_limit(self):
+    for i in range(120):
+      state = self._plan(10. + .05 * i, 55, 35)
+    assert state == State.inactive
+    assert self._feed(17., 55, 35)[0] == State.inactive
+    assert self._feed(18., 30, 35)[0] == State.active
+    assert self.p.sla._automatic_change
+
+  def test_manual_override_survives_timeout_and_matching_sign_until_fresh_confirmation(self):
+    self._engage(45)
+    assert self._feed(10.8, 45, 40)[0] == State.inactive
+    self._expire(55, 40)
+    assert self._feed(17., 40, 40)[0] == State.inactive
+    assert self._feed(18., 35, 40)[0] == State.preActive
+    minus = 1 << Button.Type.decelCruise
+    assert self._plan(18.05, 35, 40) == State.preActive
+    assert self._plan(18.10, 35, 40, pressed=minus) == State.preActive
+    assert self._plan(18.15, 35, 40, toggle=minus) == State.active
+    assert not self.p.sla._automatic_change
+    assert self._feed(19., 35, 35)[0] == State.active
+    assert self._feed(24., 30, 35)[0] == State.active
+    assert self.p.sla._automatic_change
+
+  @parameterized.expand([(False,), (True,)])
+  def test_manual_adjustment_during_or_after_ignored_prompt_wins(self, after):
+    self._engage(45)
+    if after:
+      self._expire(65, 45)
+      assert self._feed(16.5, 65, 44)[0] == State.inactive
+    else:
+      assert self._feed(10.8, 65, 45)[0] == State.preActive
+      for i in range(101):
+        state = self._feed(11. + .05 * i, 65, 44, stamp=11. + i // 20)[0]
+        assert state != State.active
+      assert state == State.inactive
+    assert self._feed(17., 40, 44)[0] == State.preActive
+    assert self._plan(18., 40, 44, enabled=False) == State.disabled
+    for i in range(15):
+      state = self._plan(19. + i * .05, 40, 40)
+    assert state == State.active
+
   def test_one_map_publication_repeated_twenty_times_never_raises_cruise(self):
     self._engage(35)
     for i in range(20):
@@ -413,10 +513,7 @@ class TestSantaFeSLA(OpenpilotTestCase):
 
   @parameterized.expand([(0,), (10,), (-10,)])
   def test_two_map_publications_then_rapid_correction(self, value):
-    r = self.p.resolver
-    self.params.put("SpeedLimitOffsetType", int(OffsetType.percentage), block=True)
-    self.params.put("SpeedLimitValueOffset", value, block=True)
-    r.offset_type, r.offset_value = OffsetType.percentage, value
+    self._percent(value)
     a, b = 35 * (1 + value / 100.), 45 * (1 + value / 100.)
     self._engage(35, a)
     assert self._feed(11., 45, a) == (State.active, pytest.approx(a))
@@ -451,7 +548,7 @@ class TestSantaFeSLA(OpenpilotTestCase):
     self._feed(12., 45, 35)
     assert self._feed(13., 35, 45, pressed=1 << Button.Type.decelCruise)[0] == State.preActive
 
-  def _card_hold(self, a, b, key, frames, *, automatic=True, elapsed=.5):
+  def _card_hold(self, a, b, key, frames, *, automatic=True, elapsed=.5, after_timeout=False):
     h = self.h
     h.v_cruise_kph = h.v_cruise_cluster_kph = round(a * CV.MPH_TO_KPH, 1)
     cs = car.CarState(cruiseState={"available": True})
@@ -467,6 +564,10 @@ class TestSantaFeSLA(OpenpilotTestCase):
     lp.speedLimit.assist.state = State.active if automatic else State.preActive
     lp.speedLimit.resolver.speedLimitFinalLast = a * MPH
     tick(10.)
+    if after_timeout:
+      lp.speedLimit.assist.state = State.inactive
+      lp.speedLimit.resolver.speedLimitFinalLast = 65 * MPH
+      tick(10.5)
     lp.speedLimit.assist.state = State.active
     lp.speedLimit.resolver.speedLimitFinalLast = b * MPH
     assert tick(11.) == pytest.approx(b, abs=.04)
@@ -491,6 +592,10 @@ class TestSantaFeSLA(OpenpilotTestCase):
     assert self._feed(18., b, a)[0] == State.inactive
     self._feed(19., 40, a)
     assert self._feed(20., 40, a) == (State.active, pytest.approx(40.))
+
+  def test_automatic_change_after_timeout_can_still_be_undone(self):
+    speeds, _ = self._card_hold(35, 45, Button.Type.decelCruise, 65, after_timeout=True)
+    assert speeds[-1] == pytest.approx(35., abs=.04)
 
   # The stock imperial long press rounds 72.4 km/h down to the next 8 km/h grid point.
   @parameterized.expand([(49, True, .2, 44.), (50, True, .2, 35.), (55, False, .2, 72. * CV.KPH_TO_MPH),

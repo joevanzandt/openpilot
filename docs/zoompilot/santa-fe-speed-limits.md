@@ -1,6 +1,6 @@
 # Santa Fe Hybrid · Speed Limit Assist
 
-**Experimental branch for disconnected bench testing.** This revision extends the lookahead build at `68caa3f8fcb0` on the same branch. It has no vehicle validation. Leave the device disconnected from the vehicle.
+**Experimental branch for disconnected bench testing.** This revision extends the lookahead build at `ede1dbe44008` on the same branch. It has no vehicle validation. Leave the device disconnected from the vehicle.
 
 ## When a new limit arrives
 
@@ -11,11 +11,17 @@ The following rules apply to an already active session. The current cruise setti
 - Any larger change requires confirmation. After an automatic or confirmed change, a second change less than five seconds later normally requires confirmation in either direction. The sole exception is a downward correction back to the exact setting before an automatic increase, while that increase is still in effect and the driver has not intervened. At five seconds the ordinary rule resumes for new changes. A pending prompt cannot approve itself when the window ends.
 - A press begun before a prompt remains a manual adjustment. Confirmation requires the planner to observe the buttons released after the prompt starts, then a matching press and release for that target. A tap too fast to observe can be missed. A changed target invalidates a pending press. The planner sees the prompt state and has no feedback from the physical display.
 
-The original initial engagement and manual override rules still apply. A speed limit can be wrong or arrive late. The five-second check cannot judge whether a requested maneuver is appropriate for the road.
+A speed limit can be wrong or arrive late. The five-second check cannot judge whether a requested maneuver is appropriate for the road.
+
+## Ignoring a prompt and changing cruise manually
+
+- Initial engagement still follows the original checks. If a prompt expires without a manual adjustment, cruise stays at the existing setting. Only that posted limit is skipped, even if the map drops out and returns or the offset changes. The next distinct limit is evaluated against the retained setting, including the usual step, timing, preview and map checks. There is no delayed acceptance of the ignored proposal.
+- If you move the cruise setting away from the assisted target, a fresh matching confirmation is required to return to automatic changes during that engagement. Ignoring a later prompt does not cancel that choice. If a new sign already matches your displayed setting, cruise stays manual until a different target offers a direction to confirm. Disengaging ends the session.
+- At +13%, a 45 mph zone gives a 50.85 mph target. Ignore a proposed 65 mph zone and cruise stays at 50.85 mph before rounding. A later 55 mph zone gives 62.15 mph, a change of 11.30 mph. It can qualify automatically after two map readings. If you manually chose 52 mph, the same 55 mph zone requires confirmation.
 
 ## Automatic increases and one-change undo
 
-- An eligible automatic increase from the map needs two consecutive matching current readings with distinct, increasing timestamps less than two seconds apart. Repeated planner samples of one publication count once. A missing fix, invalid reading, different candidate or change of source breaks the pair. The resolver holds the previous limit during that check. Decreases and prompts for larger or rapid changes do not wait for a second reading.
+- An eligible automatic increase from the map needs two consecutive matching current readings with distinct, increasing timestamps less than two seconds apart. The posted limit and the offset target can each differ by at most 0.00001 m/s (about 0.000022 mph) between readings. This accommodates tiny differences in the map message without rounding the threshold to whole mph. The cruise baseline must stay the same. Repeated planner samples of one publication count once. A missing fix, invalid reading, different candidate or change of source breaks the pair. The resolver holds the previous limit during that check. Decreases and prompts for larger or rapid changes do not wait for a second reading.
 - For example, one 45 mph reading between 35 mph readings leaves cruise at 35. Two matching 45 mph readings can raise it to 45. A prompt correction to 35 restores 35. A subsequent 40 or 55 instead of that exact correction requires a fresh press inside five seconds.
 - After an automatic change, begin and complete a fresh opposite-direction hold before five seconds have elapsed. Hold **DOWN** after an increase or **UP** after a decrease for the normal long-press interval (50 control ticks, about half a second). This restores the prior cruise setting once. Continued holding and release add no further steps. Undoing a decrease can increase cruise above the newly reported limit.
 - The same target stays dismissed through a temporary map outage. A distinct limit is evaluated against the restored setting with the usual size, timing, preview and confirmation rules. A manual adjustment or disengagement still has its usual effect. No undo is armed on engagement, a driver confirmation, a prior held press or at cruise standstill. Taps, same-direction holds and holds outside the window keep their usual functions.

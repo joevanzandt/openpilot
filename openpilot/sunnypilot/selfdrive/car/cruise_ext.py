@@ -273,8 +273,9 @@ class VCruiseHelperSP:
                                                     self.update_speed_limit_final_last_changed):
       before = self.v_cruise_kph
       self.v_cruise_kph = np.clip(round(self.speed_limit_final_last_kph, 1), self.v_cruise_min, V_CRUISE_MAX)
-      automatic = self.prev_sla_state == SpeedLimitAssistState.active or (
-        self.prev_sla_state == SpeedLimitAssistState.inactive and self._dismissed_kph is not None)
+      # A changed target can also be adopted directly from inactive after an
+      # undo or timeout. Driver confirmations always come from preActive.
+      automatic = self.prev_sla_state in (SpeedLimitAssistState.active, SpeedLimitAssistState.inactive)
       if (automatic and self._undo_allowed and self.update_speed_limit_final_last_changed and
           self.v_cruise_min <= before <= V_CRUISE_MAX and before != self.v_cruise_kph and
           not any(self.enable_button_timers[k] for k in RECONCILE_BUTTONS)):
