@@ -1,5 +1,5 @@
 """Offline tests for the Santa Fe Hybrid Speed Limit Assist port. No car or CAN transport."""
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from opendbc.car import gen_empty_fingerprint
 from opendbc.car.hyundai.interface import CarInterface
@@ -12,8 +12,8 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.cruise import VCruiseHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_mirror import SpeedLimitAssistMirror
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode, Policy
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode, OffsetType, Policy
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.santa_fe_assist import SantaFeSpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENTS_SP
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import ET
 from openpilot.sunnypilot.system.params_migration_zp import _fold_speed_limit_sources
@@ -43,7 +43,7 @@ class TestSantaFeSLA(OpenpilotTestCase):
 
   def test_sole_owner(self):
     assert not self.h.cruise_arbiter.applicable
-    assert type(self.p.sla) is SpeedLimitAssist
+    assert type(self.p.sla) is SantaFeSpeedLimitAssist
     assert self.p._sla_owner(False) is self.p.sla
     assert self.p._sla_owner(True) is self.p.sla
     assert ".zoompilot." in type(self.p.scc.vision).__module__
@@ -109,3 +109,143 @@ class TestSantaFeSLA(OpenpilotTestCase):
       saved["CarParamsPersistent"] = platform(False)[0].to_bytes()
       _fold_speed_limit_sources(params)
       params.put.assert_called_once_with("SpeedLimitPolicy", 2, block=True)
+
+  def _plan(self, now, limit, cluster, *, ego=30., pressed=0, toggle=0, enabled=True, timestamp=None):
+    r = self.p.resolver
+    r.speed_limit = limit * MPH
+    r.speed_limit_offset = r._get_speed_limit_offset()
+    r.update_speed_limit_states()
+    sla = self.p.sla
+    self.p.events_sp.clear()
+    with patch("time.monotonic", return_value=now):
+      sla.sample_buttons(pressed, now if timestamp is None else timestamp)
+      sla.update_buttons(toggle)
+      sla.update(enabled, False, ego * MPH, 0., cluster * MPH, r.speed_limit, r.speed_limit_final_last,
+                 r.speed_limit_valid or r.speed_limit_last_valid, 0., self.p.events_sp)
+    return sla.state
+
+  def _engage(self, limit, cluster=None):
+    for i in range(15):
+      state = self._plan(10. + i * .05, limit, limit if cluster is None else cluster)
+    assert state == State.active
+
+  def test_equal_ten_uses_setpoint_in_slow_traffic(self):
+    self._engage(35)
+    assert self._plan(11., 45, 35, ego=12) == State.active
+    self._plan(11.05, 45, 45)
+    assert self._plan(11.1, 45, 45) == State.active
+    assert self._plan(16., 35, 45, ego=12) == State.active
+
+  def test_larger_highway_change_needs_confirmation(self):
+    self._engage(55)
+    assert self._plan(11., 70, 55) == State.preActive
+
+  def test_fixed_offset_does_not_expand_allowance(self):
+    self.p.resolver.offset_type = OffsetType.fixed
+    self.p.resolver.offset_value = 5
+    self._engage(55, 60)
+    assert self._plan(11., 45, 60) == State.active
+    assert self._plan(17., 56, 50) == State.preActive
+
+  def test_percent_includes_unrounded_fraction_and_card_rounding(self):
+    self.p.resolver.offset_type = OffsetType.percentage
+    self.p.resolver.offset_value = 10
+    rounded = round(49.5 * CV.MPH_TO_KPH, 1) * CV.KPH_TO_MPH
+    self._engage(45, rounded)
+    assert self._plan(11., 35, rounded) == State.active
+    assert self._plan(16., 45.1, 38.5) == State.preActive
+
+  def test_negative_percentage_shrinks_allowance(self):
+    self.p.resolver.offset_type = OffsetType.percentage
+    self.p.resolver.offset_value = -10
+    self._engage(40, 36)
+    assert self._plan(11., 50, 36) == State.active
+    assert self._plan(16., 39, 45) == State.preActive
+
+  def test_second_change_just_inside_window(self):
+    self._engage(55)
+    assert self._plan(11., 45, 55) == State.active
+    self._plan(11.05, 45, 45)
+    assert self._plan(11.1, 45, 45) == State.active
+    assert self._plan(15.999, 35, 45) == State.preActive
+    assert self._plan(16.1, 35, 45) == State.preActive
+
+  def test_first_frame_after_handoff_and_fresh_confirmation(self):
+    self._engage(35)
+    plus = 1 << Button.Type.accelCruise
+    assert self._plan(11., 45, 35) == State.active
+    assert self._plan(11.05, 55, 45) == State.preActive
+    assert self._plan(11.10, 55, 45) == State.preActive
+    assert self._plan(11.15, 55, 45, pressed=plus) == State.preActive
+    assert self._plan(11.20, 55, 45, toggle=plus) == State.active
+    assert self._plan(16.1, 60, 55, toggle=plus) == State.preActive
+
+  def test_reacquiring_the_same_limit_does_not_restart_timer(self):
+    self._engage(45)
+    assert self._plan(11., 55, 45) == State.active
+    self._plan(11.05, 55, 55)
+    assert self._plan(13., 0, 55) == State.active
+    assert self._plan(14., 55, 55) == State.active
+    assert self._plan(16., 65, 55) == State.active
+
+  def test_disengagement_clears_repeat_guard(self):
+    self._engage(35)
+    assert self._plan(11., 45, 35) == State.active
+    assert self._plan(11.1, 45, 45, enabled=False) == State.disabled
+    for i in range(15):
+      self._plan(12. + i * .05, 45, 45)
+    assert self._plan(13., 55, 45) == State.active
+
+  def test_release_before_sign_and_release_without_press_cannot_confirm(self):
+    plus = 1 << Button.Type.accelCruise
+    self._engage(35)
+    assert self._plan(11., 35, 36, toggle=plus) == State.inactive
+    assert self._plan(11.25, 45, 36, toggle=plus) == State.preActive
+    assert self._plan(11.30, 45, 36, toggle=plus) == State.preActive
+    assert self._plan(11.35, 45, 36) == State.preActive
+
+  def test_held_button_cannot_accept_a_new_prompt(self):
+    minus = 1 << Button.Type.decelCruise
+    self._engage(55)
+    assert self._plan(11., 35, 55, pressed=minus) == State.preActive
+    assert self._plan(11.05, 35, 55, pressed=minus) == State.preActive
+    assert self._plan(11.10, 35, 55, toggle=minus) == State.preActive
+    assert self._plan(11.15, 35, 55, pressed=minus, toggle=minus) == State.preActive
+    assert self._plan(11.20, 35, 55) == State.active
+
+  def test_prompt_replacement_discards_downstroke(self):
+    plus = 1 << Button.Type.accelCruise
+    self._engage(30)
+    self._plan(11., 45, 30)
+    self._plan(11.05, 45, 30)
+    self._plan(11.10, 45, 30, pressed=plus)
+    assert self._plan(11.15, 55, 30, toggle=plus) == State.preActive
+    assert self._plan(11.20, 55, 30, toggle=plus) == State.preActive
+
+  def test_stale_samples_and_wrong_direction_cannot_confirm(self):
+    plus, minus = 1 << Button.Type.accelCruise, 1 << Button.Type.decelCruise
+    self._engage(35)
+    self._plan(11., 55, 35)
+    self._plan(11.05, 55, 35)
+    self._plan(11.1, 55, 35, pressed=plus, timestamp=10.)
+    assert self._plan(11.15, 55, 35, toggle=plus) == State.preActive
+    self._plan(11.2, 55, 35, pressed=minus, toggle=plus)
+    assert self._plan(11.25, 55, 35, toggle=plus | minus) == State.preActive
+
+  def test_press_which_predates_prompt_keeps_manual_increment(self):
+    h = self.h
+    h.v_cruise_kph = h.v_cruise_cluster_kph = 35 * CV.MPH_TO_KPH
+    lp = custom.LongitudinalPlanSP()
+    lp.speedLimit.resolver.speedLimitValid = True
+    lp.speedLimit.resolver.speedLimitFinalLast = 35 * MPH
+    lp.speedLimit.assist.state = State.active
+    cs = car.CarState(cruiseState={"available": True})
+    cs.buttonEvents = [Button(type=Button.Type.accelCruise, pressed=True)]
+    h.update_speed_limit_assist(False, lp)
+    h.update_v_cruise(cs, True, False)
+    lp.speedLimit.assist.state = State.preActive
+    lp.speedLimit.resolver.speedLimitFinalLast = 55 * MPH
+    cs.buttonEvents = [Button(type=Button.Type.accelCruise, pressed=False)]
+    h.update_speed_limit_assist(False, lp)
+    h.update_v_cruise(cs, True, False)
+    assert round(h.v_cruise_cluster_kph * CV.KPH_TO_MPH) == 36

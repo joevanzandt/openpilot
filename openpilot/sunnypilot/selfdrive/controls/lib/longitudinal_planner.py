@@ -26,7 +26,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.limits imp
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.zoompilot import make_smart_cruise_control
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_mirror import SpeedLimitAssistMirror
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import use_sunnypilot_sla
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.santa_fe_assist import SantaFeSpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers import pcm_machine_owns_sla
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.icbm_latch import icbm_active
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist_zp import SpeedLimitAssistZP
@@ -62,9 +62,8 @@ class LongitudinalPlannerSP:
     self.CP = CP
     self.CP_SP = CP_SP
     self.resolver = SpeedLimitResolver(CP, CP_SP)
-    # The original controller consumes the release toggles already published by selfdrived.
     # This choice is fixed for this CarParams. No ICBM handoff is possible on this platform.
-    self.sunny_sla = SpeedLimitAssist(CP, CP_SP) if use_sunnypilot_sla(CP) else None
+    self.sunny_sla = SantaFeSpeedLimitAssist(CP, CP_SP, self.resolver) if use_sunnypilot_sla(CP) else None
     # For other cars whose setpoint only the driver can move, run the ZP machine here; everywhere
     # else it runs in card (the cruise arbiter, next to the buttons and the setpoint) and
     # gets mirrored (speed_limit.helpers.pcm_machine_owns_sla). On Mazda alpha long the owner
@@ -115,6 +114,10 @@ class LongitudinalPlannerSP:
       self.sla = sla
     if self.sunny_sla is None:
       self.sla_mirror.session = sm['carStateSP'].zoompilot.cruiseSession
+    else:
+      # Pair the release toggle from plannerd with the same selfdrived sample's held buttons.
+      sample_time = sm.logMonoTime['selfdriveStateSP'] / 1e9 if sm.valid['selfdriveStateSP'] else 0.
+      self.sunny_sla.sample_buttons(sm['selfdriveStateSP'].buttonsPressed, sample_time)
     has_speed_limit = self.resolver.speed_limit_valid or self.resolver.speed_limit_last_valid
     self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)

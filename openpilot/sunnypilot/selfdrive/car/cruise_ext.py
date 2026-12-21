@@ -104,6 +104,7 @@ class VCruiseHelperSP:
     self.prev_speed_limit_final_last_kph = 0.
     self.req_plus = False
     self.req_minus = False
+    self._sla_confirm_presses: set[int] = set()
 
   @property
   def pcm_cruise_speed(self) -> bool:
@@ -171,6 +172,17 @@ class VCruiseHelperSP:
     # tracked in both modes: the ICBM latch waits for them to settle
     update_manual_button_timers(CS, self.enable_button_timers)
     self.update_icbm_latch(CS, enabled)
+    if self.sunny_sla:
+      # Decide at button-down. A press already in progress when the prompt opens
+      # keeps its usual manual increment, even if it is released during the prompt.
+      for b in CS.buttonEvents:
+        if b.pressed:
+          self._sla_confirm_presses.discard(b.type.raw)
+          if enabled and self.sla_state == SpeedLimitAssistState.preActive and (
+            (b.type.raw == ButtonType.accelCruise and self.req_plus) or
+            (b.type.raw == ButtonType.decelCruise and self.req_minus)
+          ):
+            self._sla_confirm_presses.add(b.type.raw)
 
     # special enabled state for non pcmCruiseSpeed, unchanged for non pcmCruise
     if not self.pcm_cruise_speed:
@@ -271,13 +283,7 @@ class VCruiseHelperSP:
 
   def update_speed_limit_assist_pre_active_confirmed(self, button_type) -> bool:
     if self.sunny_sla:
-      if self.sla_state == SpeedLimitAssistState.preActive or self.prev_sla_state == SpeedLimitAssistState.preActive:
-        if button_type == ButtonType.decelCruise and self.req_minus:
-          return True
-        if button_type == ButtonType.accelCruise and self.req_plus:
-          return True
-
-      return False
+      return button_type in self._sla_confirm_presses
 
     # upstream's hook in the increment path: a confirm- or dismiss-owned press carries
     # session semantics, and the ECU's own step comes back via dash reconciliation, so

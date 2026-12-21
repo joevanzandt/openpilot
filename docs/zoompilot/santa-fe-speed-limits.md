@@ -1,14 +1,23 @@
 # Santa Fe Hybrid · Speed Limit Assist
 
-**Offline review only. A cruise button release from before a new speed-limit prompt can accept the new speed.** In a synthetic run, a driver released + at 1.15 s after stepping from 35 to 36 mph. A 45 mph limit arrived at 1.40 s. Both this branch and the pinned sunnypilot controller set cruise to 45 mph without a second press. Unmodified Zoompilot stayed at 36 and prompted. This behavior is part of the upstream match and is a reason to withhold the branch from road use.
+**Experimental branch for disconnected bench testing.** This is a change to the Speed Limit Assist confirmation policy on top of `santa-fe-sla` at `6e942417564f`. It has no vehicle validation. Leave the device disconnected from the vehicle.
 
-## What changes
+## When a new limit arrives
 
-The branch starts at [Zoompilot 2026.12.08](https://github.com/zoompilot/zoompilot/commit/61b238dab3b9cb216ad574b89d71c095c7bc8e97) and follows [sunnypilot dev 2026.003.000](https://github.com/sunnypilot/sunnypilot/commit/66772d4b6a722ca2edc7dd0558a11baabc9daed2) from December 18, 2026. The upstream assist controller in the two snapshots is byte-identical. It reads button releases for half a second. Zoompilot normally uses a separate cruise arbiter on this vehicle.
+The following rules apply to an already active session. The current cruise setting and the proposed target after its offset determine the size of the change. Traffic may hold the actual vehicle speed below the setting.
+
+- With no offset or a fixed offset, an increase or decrease of up to 10 mph is eligible for automatic acceptance. The threshold is the same physical speed in metric mode.
+- With a percentage offset, multiply 10 mph by the same factor as the target. At +10% the threshold is 11 mph. At −10% it is 9 mph. The comparison accounts for the 0.1 km/h precision of the stored cruise setting.
+- Any larger change requires confirmation. After an automatic or confirmed change, a second change less than five seconds later requires confirmation in either direction. At five seconds the ordinary rule resumes for new changes. A pending prompt cannot approve itself when the window ends.
+- A press begun before a prompt remains a manual adjustment. Confirmation requires the planner to observe the buttons released after the prompt starts, then a matching press and release for that target. A tap too fast to observe can be missed. A changed target invalidates a pending press. The planner sees the prompt state and has no feedback from the physical display.
+
+The original initial engagement and manual override rules still apply. A speed limit can be wrong or arrive late. The five-second check cannot judge whether a requested maneuver is appropriate for the road.
+
+## Inherited behavior
 
 The switch is fixed per drive. It requires the Hyundai 2022–23 Santa Fe Hybrid fingerprint, openpilot longitudinal control, and a cruise setpoint owned by openpilot. There is no change to whether Alpha Long is selected. Stock adaptive cruise, other cars and Zoompilot's separate model-based Set Speed Assist keep their existing paths.
 
-- The planner runs the original SpeedLimitAssist. The card-side arbiter stays passive, so there is one owner. The original confirmation and setpoint hooks consume planner state.
+- The planner uses a Santa Fe subclass of SpeedLimitAssist. The card-side arbiter remains passive. The cruise helper separates manual from confirmation presses at button-down.
 - The resolver uses sunnypilot's map lookahead, source selection and unfiltered vehicle reading. Source selection also determines the limit shown in Info and Warning modes.
 - The 3X menu restores Car Only, Map Only, Car First, Map First and Combined. A stored Auto value of 2 now means Car First. Prior choices already erased by Zoompilot cannot be recovered. The last saved vehicle configuration is used to preserve options 3 and 4 across restarts.
 - The 3X warning text and chimes use the upstream event mappings. The web-based sunnylink settings and comma four menu remain Zoompilot's. They may label value 2 as Auto and omit options 3 and 4.
@@ -16,19 +25,17 @@ The switch is fixed per drive. It requires the Hyundai 2022–23 Santa Fe Hybrid
 
 ## Examples from the offline checks
 
-All speeds below are cruise settings in mph. The examples use Map Only, zero offset, an engaged system and an active session before the limit changes.
-
-| Input | Zoompilot | This branch and sunnypilot dev |
-| --- | --- | --- |
-| 55 to 65 | 55 | 65 |
-| 65 to 45, confirmed with − | 65 with the planner capped at 45 | 45 |
-| 35 to 36 by hand, then 45 a quarter-second after release | 36 with a prompt | 45 without another press |
-
-These cases concern set speeds, not measured road speeds. A driver-selected change above the confirmation threshold may be followed by automatic target changes. Temporary sign loss can retain the last valid limit. The upstream map code also carries a known timing caveat about upcoming limits. Test recorded routes and process timing independently before drawing conclusions about a particular car.
+| Situation | Expected cruise decision |
+| --- | --- |
+| 35 mph to 45 mph or the reverse, no offset | Automatic when eligible |
+| 45 mph to 55 mph after 3 seconds at the previous new limit | Ask for a fresh press |
+| 55 mph to 70 mph | Ask for a fresh press |
+| 35 mph to 45 mph with +10% | Eligible for 38.5 mph to 49.5 mph before setpoint rounding |
+| Manual tap from 35 mph to 36 mph, then 45 mph a quarter-second later | Keep the manual setting and prompt |
 
 ## Validation boundary
 
-The companion archive includes repeatable synthetic comparisons with the upstream reference and the test record. The Python host uses the real message schemas and the Hyundai parameter builder with an empty synthetic fingerprint. It replaces device parameters, messaging transport, hardware and other host services. Curve targets are held out of the comparison. There is no live car, actuator output, actual route replay, hardware-in-the-loop check, on-device display test or signed release. The test results cover the sampled inputs only.
+The host checks use synthetic messages, simulated timing and an empty Hyundai fingerprint. They cover control decisions and button timing. They do not validate real map accuracy, the on-device display, driving model behavior, actuation, hardware or vehicle dynamics.
 
 This software is licensed under a custom license requiring permission for use.
 
