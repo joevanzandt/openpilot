@@ -8,8 +8,10 @@ See the LICENSE.md file in the root directory for more details.
 import time
 import requests
 from requests.exceptions import (SSLError, RequestException, HTTPError)
+from openpilot.common.hardware import HARDWARE
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.models import kronos
 from openpilot.sunnypilot.models.helpers import is_bundle_version_compatible
 from openpilot.cereal import custom
 
@@ -71,6 +73,23 @@ class ModelParser:
   def parse_models(json_data: dict) -> list[custom.ModelManagerSP.ModelBundle]:
     found_bundles = [ModelParser._parse_bundle(bundle) for bundle in json_data.get("bundles", [])]
     return [bundle for bundle in found_bundles if is_bundle_version_compatible(bundle.to_dict())]
+
+
+def _device_bundles(source: str, bundles: list) -> list:
+  # Apply the same overlay in the panel and the download manager. Never write
+  # it into the remote cache or turn a fetch failure into a one-model catalog.
+  if source != "qcom" or not bundles:
+    return bundles
+  try:
+    if HARDWARE.get_device_type() != "tizi":
+      return bundles
+    pinned = ModelParser.parse_models({"bundles": [kronos.manifest()]})
+  except Exception:
+    cloudlog.exception("Optional Kronos entry unavailable")
+    return bundles
+  if not pinned:
+    return bundles
+  return [b for b in bundles if not kronos.is_kronos(b)] + pinned
 
 
 class ModelCache:
@@ -179,6 +198,9 @@ class ModelFetcher:
     return not any(bundle.get("is_big") is True for bundle in bundles)
 
   def get_bundles_for_source(self, source: str) -> list[custom.ModelManagerSP.ModelBundle]:
+    return _device_bundles(source, self._get_remote_bundles(source))
+
+  def _get_remote_bundles(self, source: str) -> list[custom.ModelManagerSP.ModelBundle]:
     if source not in self.MODEL_SOURCES:
       cloudlog.warning(f"Unknown model source: {source}")
       return []
@@ -228,7 +250,7 @@ def get_cached_bundles(params: Params, source: str) -> list[custom.ModelManagerS
   if not cached_data:
     return []
   try:
-    return ModelParser.parse_models(cached_data)
+    return _device_bundles(source, ModelParser.parse_models(cached_data))
   except Exception as e:
     cloudlog.warning(f"Failed to parse cached models for source {source}: {e}")
     return []

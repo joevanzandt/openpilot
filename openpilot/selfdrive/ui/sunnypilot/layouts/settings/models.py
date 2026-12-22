@@ -9,6 +9,7 @@ import time
 import raylib_nb as rl
 
 from openpilot.cereal import custom
+from openpilot.sunnypilot.models import kronos
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle, resolve_bundle_by_ref
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.ui_state import device, ui_state
@@ -201,6 +202,16 @@ class ModelsLayout(Widget):
       device._reset_interactive_timeout()
 
     state = self._download_row_state(progresses, bundle.internalName)
+    if kronos.is_kronos(bundle):
+      if bundle.status == custom.ModelManagerSP.DownloadStatus.failed:
+        if all(p.progress >= 100 for p in progresses):
+          state["status_text"] = tr("3X check failed")
+        elif progresses[-1].status == custom.ModelManagerSP.DownloadStatus.failed:
+          state["status_text"] = tr("camera file failed")
+        else:
+          state["status_text"] = tr("model file failed")
+      elif all(p.progress >= 100 for p in progresses) and not any(p.canceling for p in progresses):
+        state["status_text"] = tr("checking on 3X")
     if queued := queued_name(bundle.ref):
       state["name"] += f"  |  {queued} {tr('queued')}"
     self.download_item.action_item.update(**state)
@@ -326,9 +337,21 @@ class ModelsLayout(Widget):
     self.model_dialog = None
     if selected_ref == "Default":
       if self._selection_source in ACTIVE_BUNDLE_KEYS:
+        if self._selection_source == "qcom" and ui_state.params.get("ModelManager_DownloadRef") == kronos.REF:
+          ui_state.params.remove("ModelManager_DownloadRef")
         ui_state.params.remove(ACTIVE_BUNDLE_KEYS[self._selection_source])
       return
     if selected_bundle := self._resolve_selected_bundle(selected_ref):
+      if kronos.is_kronos(selected_bundle):
+        def confirm(response):
+          if response == DialogResult.CONFIRM and ui_state.params.get_bool("IsOffroad"):
+            ui_state.params.put("ModelManager_DownloadRef", kronos.REF)
+
+        gui_app.push_widget(ConfirmDialog(
+          tr("Experimental 3X model. A successful parked check selects Kronos for the next drive. "
+             "It cannot verify steering, braking or traffic light behavior on the road."),
+          tr("Download & Check"), callback=confirm))
+        return
       ui_state.params.put("ModelManager_DownloadRef", selected_bundle.ref)
 
   def _resolve_selected_bundle(self, ref):

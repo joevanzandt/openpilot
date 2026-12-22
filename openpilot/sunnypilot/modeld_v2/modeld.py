@@ -53,6 +53,7 @@ from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.modeld_v2.helpers import load_model
 from openpilot.sunnypilot.modeld_v2.frame_fusion import fused_with_warp
 from openpilot.sunnypilot.modeld_v2.model_adapters import get_model_adapter
+from openpilot.sunnypilot.models import kronos
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 from openpilot.sunnypilot import jetlink_adapter
@@ -94,11 +95,14 @@ class ModelState(ModelStateBase):
   inputs: dict[str, np.ndarray]
   prev_desire: np.ndarray
 
-  def __init__(self, cam_w: int, cam_h: int, chestnut: bool = False):
+  def __init__(self, cam_w: int, cam_h: int, chestnut: bool = False, *, check_bundle=None):
     ModelStateBase.__init__(self)
 
     env_pkl = os.environ.get('COMBINED_MODEL_PKL')
-    if env_pkl and os.path.exists(env_pkl):
+    if check_bundle is not None:
+      kronos.check_offroad(Params())
+      model_bundle = check_bundle
+    elif env_pkl and os.path.exists(env_pkl):
       model_bundle = None
     else:
       model_bundle = get_active_bundle(chestnut=chestnut)
@@ -117,13 +121,22 @@ class ModelState(ModelStateBase):
 
   def _init_combined(self, pkl_path, cam_w, cam_h, bundle):
     cloudlog.warning(f"loading combined pkl: {pkl_path}")
-    jits = load_model(pkl_path, extend=fused_with_warp(cam_w, cam_h, self.chestnut))
-
-    metadata = jits['metadata']
-    self.WARP_DEV = metadata.get('warp_dev', 'QCOM') if COMMA_HARDWARE else 'CPU'
-    self.DEV = ('AMD' if self.chestnut else 'QCOM') if COMMA_HARDWARE else 'CPU'
-    self.QUEUE_DEV = self.DEV
-    self.adapter = get_model_adapter(jits, cam_w, cam_h, self.DEV, self.QUEUE_DEV, self.WARP_DEV, self.chestnut)
+    self.kronos = kronos.is_kronos(bundle)
+    self.road_context = None
+    self.action_curvature_speed = None
+    if self.kronos:
+      from openpilot.sunnypilot.modeld_v2.kronos_runtime import KronosAdapter
+      self.adapter = KronosAdapter(pkl_path, bundle, cam_w, cam_h, self.chestnut)
+      self.DEV = self.QUEUE_DEV = self.WARP_DEV = self.adapter.model_device
+      self.action_curvature_speed = self.adapter.action_curvature_speed
+      self.road_context = self.adapter.road_context
+    else:
+      jits = load_model(pkl_path, extend=fused_with_warp(cam_w, cam_h, self.chestnut))
+      metadata = jits['metadata']
+      self.WARP_DEV = metadata.get('warp_dev', 'QCOM') if COMMA_HARDWARE else 'CPU'
+      self.DEV = ('AMD' if self.chestnut else 'QCOM') if COMMA_HARDWARE else 'CPU'
+      self.QUEUE_DEV = self.DEV
+      self.adapter = get_model_adapter(jits, cam_w, cam_h, self.DEV, self.QUEUE_DEV, self.WARP_DEV, self.chestnut)
     self.vision_output_slices = self.adapter.vision_output_slices
     self.policy_output_slices = self.adapter.policy_output_slices
     self._policy_slices_list = self.adapter._policy_slices_list
@@ -199,7 +212,7 @@ class ModelState(ModelStateBase):
 
     if self._combined_model_type == 'supercombo':
       model_output = raw_outputs.numpy().flatten()
-      if self.chestnut and not np.all(np.isfinite(model_output)):
+      if (self.chestnut or self.kronos) and not np.all(np.isfinite(model_output)):
         raise RuntimeError("model output not finite")
       sliced = {k: model_output[np.newaxis, v] for k, v in self.vision_output_slices.items()}
       outputs = self.parser.parse_outputs(sliced)
@@ -249,7 +262,10 @@ class ModelState(ModelStateBase):
       desired_curvature = get_curvature_from_output(model_output, curvature_plan, v_ego, lat_action_t, self.mlsim)
     else:
       desired_accel = model_output['action'][0, 1]
-      desired_curvature = model_output['action'][0, 0] / (max(2.5, v_ego))**2
+      if self.action_curvature_speed is not None:
+        desired_curvature = model_output['action'][0, 0] / self.action_curvature_speed**2
+      else:
+        desired_curvature = model_output['action'][0, 0] / (max(2.5, v_ego))**2
     if blendful is not None:
       desired_curvature += blendful(desired_curvature)
 
@@ -340,6 +356,9 @@ def main(demo=False):
       params.put_bool("ChestnutActive", model is not None)
 
   small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
+  if small_model is not None and small_model.kronos and (not use_extra_client or
+      (vipc_client_extra.width, vipc_client_extra.height) != kronos.CAMERA):
+    raise RuntimeError("Kronos requires both 3X road cameras")
   if model is None:
     model = small_model
   elif small_model is not None:
@@ -354,8 +373,10 @@ def main(demo=False):
   # messaging
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry", "modelDataV2SP"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
+  road_context = small_model.road_context if small_model is not None else None
+  extra_services = ["longitudinalPlanSP", "radarTracks"] if road_context is not None else []
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay"])
+                  "carControl", "controlsState", "lateralDelay", *extra_services])
 
   publish_state = PublishState()
   chestnut_state = None
@@ -486,6 +507,8 @@ def main(demo=False):
 
     if 'lateral_control_params' in model.numpy_inputs:
       inputs['lateral_control_params'] = np.array([v_ego, lat_delay], dtype=np.float32)
+    if road_context is not None:
+      inputs['speed_limit'] = road_context.update(sm).reshape(small_model.numpy_inputs['speed_limit'].shape)
 
     model.frame_drop_ratio = frame_drop_ratio
     mt1 = time.perf_counter()

@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,10 +18,12 @@ import requests
 from openpilot.common.params import Params
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
+from openpilot.common.hardware import HARDWARE
 from openpilot.common.hardware.hw import Paths
 
 from openpilot.cereal import messaging, custom, log
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
+from openpilot.sunnypilot.models import kronos
 from openpilot.sunnypilot.models.default_bootstrap import carry_over_picks, maybe_apply_default_model
 from openpilot.sunnypilot.models.fetcher import ModelFetcher
 from openpilot.sunnypilot.models.fetcher_zp import ModelFetcherZP
@@ -366,7 +369,19 @@ class ModelManagerSP:
           return
 
       self._set_progress(artifact, status.downloading, 0)
-      await self._download_with_retries(url, full_path, artifact)
+      try:
+        await self._download_with_retries(url, full_path, artifact)
+      except requests.HTTPError as error:
+        if error.response is None or error.response.status_code != 404:
+          raise
+        if url == kronos.MODEL_URL:
+          await self._download_with_retries(kronos.BUILD_URL, full_path, artifact)
+        elif url == kronos.WARP_URL:
+          await asyncio.to_thread(kronos.fetch_warp_from_lfs, full_path)
+          _remove_download_state(full_path)
+          self._download_start_times.pop(filename, None)
+        else:
+          raise
       self._set_progress(artifact, status.verifying, 99)
       if not await verify_file(full_path, expected_hash):
         _remove_file(full_path)
@@ -412,6 +427,33 @@ class ModelManagerSP:
     model_manager_state.availableBundles = self.available_models
     self.pm.send('modelManagerSP', msg)
 
+  def _check_kronos_request(self) -> None:
+    if self.params.get("ModelManager_DownloadRef") not in (kronos.REF, kronos.REF.encode()):
+      raise DownloadCancelled("Kronos selection cancelled or replaced")
+    kronos.check_offroad(self.params)
+
+  async def _verify_kronos(self) -> None:
+    # Keep the GPU runtime out of the manager. The worker never writes a pick.
+    self._check_kronos_request()
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-m", "openpilot.sunnypilot.modeld_v2.kronos_check")
+    try:
+      deadline = time.monotonic() + 120
+      while proc.returncode is None:
+        self._check_kronos_request()
+        if time.monotonic() >= deadline:
+          raise TimeoutError("Kronos verification timed out")
+        self._report_status()
+        try:
+          await asyncio.wait_for(proc.wait(), timeout=REPORT_INTERVAL)
+        except asyncio.TimeoutError:
+          continue
+      if proc.returncode != 0:
+        raise RuntimeError(f"Kronos verification failed with exit code {proc.returncode}")
+    finally:
+      if proc.returncode is None:
+        proc.kill()
+        await proc.wait()
+
   async def _download_bundle(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str) -> None:
     self.selected_bundle = model_bundle
     # the big model's files are only fetched where a chestnut can run them; see _fetch_big_model_files
@@ -430,6 +472,9 @@ class ModelManagerSP:
     os.makedirs(destination_path, exist_ok=True)
 
     try:
+      if kronos.is_kronos(model_bundle):
+        self._check_kronos_request()
+        kronos.check_bundle(model_bundle, HARDWARE.get_device_type(), kronos.CAMERA, source != "qcom")
       seen_artifacts: set[str] = set()
       for model in models:
         artifact = model.artifact
@@ -446,6 +491,12 @@ class ModelManagerSP:
 
       if self._download_interrupted():
         raise DownloadCancelled("Download cancelled")
+      if kronos.is_kronos(model_bundle):
+        first = model_bundle.models[0].artifact
+        self._set_progress(first, custom.ModelManagerSP.DownloadStatus.verifying, 100)
+        await self._verify_kronos()
+        self._check_kronos_request()
+        first.downloadProgress.status = custom.ModelManagerSP.DownloadStatus.downloaded
       self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.downloaded
       self.params.put(ACTIVE_BUNDLE_KEYS[source], model_bundle.to_dict(), block=True)
       self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
@@ -455,6 +506,9 @@ class ModelManagerSP:
     except Exception:
       if self.selected_bundle is not None:
         self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.failed
+        if kronos.is_kronos(model_bundle) and model_bundle.models:
+          if not any(m.artifact.downloadProgress.status == custom.ModelManagerSP.DownloadStatus.failed for m in model_bundle.models):
+            model_bundle.models[0].artifact.downloadProgress.status = custom.ModelManagerSP.DownloadStatus.failed
       raise
 
     finally:
